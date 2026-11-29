@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 45
     env:
       APP_GIT_REVISION: ${{ github.sha }}
-      MUI_REPORTING_DISABLED: "1"
+      MORF_REPORTING_DISABLED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -34,13 +34,13 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - name: UI scheduling regressions
         run: cargo test --locked -p relay-plugin --lib ui::tests
-      - name: Verify shared MUI source and build VST3
+      - name: Verify shared MORF source and build VST3
         run: |
           python3 - <<'PYPIN'
           import pathlib, re, tomllib
-          revision = re.search(r'config.mui_revision = "([0-9a-f]{40})"', pathlib.Path('plugin/src/ui.rs').read_text()).group(1)
-          sources = {p['source'].split('#')[-1] for p in tomllib.loads(pathlib.Path('Cargo.lock').read_text())['package'] if 'Matari-Audio/MUI' in p.get('source', '')}
-          assert sources == {revision}, f'MUI reporting identity differs from compiled sources: {sources}'
+          revision = re.search(r'config.morf_revision = "([0-9a-f]{40})"', pathlib.Path('plugin/src/ui.rs').read_text()).group(1)
+          sources = {p['source'].split('#')[-1] for p in tomllib.loads(pathlib.Path('Cargo.lock').read_text())['package'] if 'Matari-Audio/MORF' in p.get('source', '')}
+          assert sources == {revision}, f'MORF reporting identity differs from compiled sources: {sources}'
           PYPIN
           cargo build --locked --release -p relay-plugin --lib
           mkdir -p ui-plugin/RELAY.vst3/Contents/x86_64-linux
@@ -57,4 +57,4 @@ jobs:
     with:
       artifact-name: relay-vst3-ui
       plugin-path: RELAY.vst3
-      require-mui-diagnostics: true
+      require-morf-diagnostics: true

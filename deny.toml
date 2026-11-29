@@ -30,5 +30,5 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
   "https://github.com/Matari-Audio/moose",
-  "https://github.com/Matari-Audio/MUI",
+  "https://github.com/Matari-Audio/MORF",
 ]
