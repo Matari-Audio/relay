@@ -23,7 +23,7 @@ Open source under [MPL-2.0](LICENSE).
 
 ```text
 core/            relay-core: shared state, LAN link, WebRTC, mDNS, port mapping, playout
-plugin/          relay-plugin: MOOSE CLAP/VST3/AU insert, MUI editor
+plugin/          relay-plugin: MOOSE CLAP/VST3/AU insert, MORF editor
 apps/relay-web/  signaling worker (Durable Object) and the browser listen page
 apps/web/        matari-audio.com/relay product page (Astro)
 ```

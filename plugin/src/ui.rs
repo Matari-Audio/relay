@@ -8,10 +8,10 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use moose::mui::{Bridge, MuiEditor};
+use moose::morf::{Bridge, MorfEditor};
 use moose_core::editor::{Editor, IntoEditor};
-use mui::geometry::kurbo::Shape as _;
-use mui::prelude::*;
+use morf::geometry::kurbo::Shape as _;
+use morf::prelude::*;
 use relay_core::{Net, Peak, Shared};
 
 use crate::{P, RelayParams};
@@ -289,11 +289,11 @@ fn new_ui() -> (Ui, Fonts) {
 }
 
 pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
-    let mut config = mui::diagnostics::Config::new("relay", env!("CARGO_PKG_VERSION"));
+    let mut config = morf::diagnostics::Config::new("relay", env!("CARGO_PKG_VERSION"));
     config.build = option_env!("APP_GIT_REVISION").unwrap_or("unknown").into();
-    config.mui_revision = "41084a94dc9e811bb4955cd34b94cedcdc82efaa".into();
-    let reporter = mui::diagnostics::Reporter::start(config)
-        .inspect_err(|error| eprintln!("RELAY MUI reporting: {error}"))
+    config.morf_revision = "41084a94dc9e811bb4955cd34b94cedcdc82efaa".into();
+    let reporter = morf::diagnostics::Reporter::start(config)
+        .inspect_err(|error| eprintln!("RELAY MORF reporting: {error}"))
         .ok();
     let shared = Arc::clone(&params.link.0);
     let settings = Arc::clone(&params);
@@ -306,7 +306,7 @@ pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
     let polled_view = Arc::clone(&view);
     let polled_shared = Arc::clone(&shared);
     let polled_settings = Arc::clone(&settings);
-    let mut editor = MuiEditor::new(params, ui, SIZE, move |ui, bridge| {
+    let mut editor = MorfEditor::new(params, ui, SIZE, move |ui, bridge| {
         let _reporter = &reporter;
         build(
             ui,
@@ -885,8 +885,8 @@ fn microphones(ui: &mut Ui, shared: &Shared, fonts: &Fonts, view: &mut View) -> 
     body.id("microphones")
 }
 
-fn ink_box(path: &Path) -> Option<mui::geometry::Rect> {
-    Some(mui::geometry::bez_path(path, 0.1).ok()?.bounding_box())
+fn ink_box(path: &Path) -> Option<morf::geometry::Rect> {
+    Some(morf::geometry::bez_path(path, 0.1).ok()?.bounding_box())
 }
 
 fn centered_icon(ui: &Ui, fonts: &Fonts, glyph: char, ink: Color) -> El {
@@ -926,9 +926,10 @@ fn vertical_name(ui: &Ui, fonts: &Fonts, label: &str, ink: Color) -> El {
             if b.width() <= size.height - 8.0 && b.height() <= size.width - 4.0 {
                 let x = (size.width - b.height()) / 2.0 - b.y0;
                 let y = size.height - 4.0 + b.x0;
-                let path = run
-                    .path
-                    .rigid_transform(mui::geometry::Vec2::new(x, y), -std::f64::consts::FRAC_PI_2);
+                let path = run.path.rigid_transform(
+                    morf::geometry::Vec2::new(x, y),
+                    -std::f64::consts::FRAC_PI_2,
+                );
                 return path.map_or_else(|_| vec![], |p| vec![Draw::fill(p, ink)]);
             }
             if point_size > 7.0 {
@@ -1550,7 +1551,7 @@ mod snapshot {
         };
         let (w, h) = (logical.0 * 2, logical.1 * 2);
         ui.set_scale(Some(2.0));
-        let size = mui::layout::Size::new(f64::from(logical.0), f64::from(logical.1));
+        let size = morf::layout::Size::new(f64::from(logical.0), f64::from(logical.1));
         for _ in 0..3 {
             let root = build(
                 &mut ui,
@@ -1560,7 +1561,7 @@ mod snapshot {
                 &fonts,
                 &mut view,
             );
-            ui.frame(root, Some(size), mui::input::Input::default(), 0.0)
+            ui.frame(root, Some(size), morf::input::Input::default(), 0.0)
                 .unwrap();
         }
         if name == "standard" {
@@ -1569,7 +1570,10 @@ mod snapshot {
                 room.x + room.size.width / 2.0,
                 room.y + room.size.height / 2.0,
             );
-            for buttons in [mui::input::Buttons::PRIMARY, mui::input::Buttons::default()] {
+            for buttons in [
+                morf::input::Buttons::PRIMARY,
+                morf::input::Buttons::default(),
+            ] {
                 let root = build(
                     &mut ui,
                     &mut bridge,
@@ -1578,7 +1582,7 @@ mod snapshot {
                     &fonts,
                     &mut view,
                 );
-                let input = mui::input::PointerInput {
+                let input = morf::input::PointerInput {
                     pos: Some(pos),
                     buttons,
                     ..Default::default()
@@ -1669,24 +1673,24 @@ mod snapshot {
                 );
             }
         }
-        let rgba = mui_headless::Raster::new(w as u16, h as u16)
+        let rgba = morf_headless::Raster::new(w as u16, h as u16)
             .draw(ui.scene().unwrap(), 2.0)
             .unwrap();
         let path = std::env::temp_dir().join(format!("relay-editor-{name}.png"));
-        mui_headless::write_png(&path, w, h, &rgba).unwrap();
+        morf_headless::write_png(&path, w, h, &rgba).unwrap();
         if !about && !view.mic_panel && mode != 0.0 {
-            let id = moose::mui::widget_id(P::Quality);
+            let id = moose::morf::widget_id(P::Quality);
             for cap in [128_000, 64_000, 510_000, 192_000] {
                 let bounds = ui.scene().unwrap().layout.frame(&id).unwrap();
                 assert!(bounds.right() <= f64::from(logical.0));
-                let pos = mui::geometry::Point::new(
+                let pos = morf::geometry::Point::new(
                     bounds.x + bounds.size.width / 2.0,
                     bounds.y + bounds.size.height / 2.0,
                 );
                 for buttons in [
-                    mui::input::Buttons::PRIMARY,
-                    mui::input::Buttons::default(),
-                    mui::input::Buttons::default(),
+                    morf::input::Buttons::PRIMARY,
+                    morf::input::Buttons::default(),
+                    morf::input::Buttons::default(),
                 ] {
                     let root = build(
                         &mut ui,
@@ -1696,7 +1700,7 @@ mod snapshot {
                         &fonts,
                         &mut view,
                     );
-                    let input = mui::input::PointerInput {
+                    let input = morf::input::PointerInput {
                         pos: Some(pos),
                         buttons,
                         ..Default::default()
@@ -1786,21 +1790,21 @@ mod snapshot {
             }));
         let (mut ui, fonts) = new_ui();
         let mut view = View::default();
-        let size = mui::layout::Size::new(250.0, 100.0);
+        let size = morf::layout::Size::new(250.0, 100.0);
         let mut draw = |input| {
             let root = microphones(&mut ui, &shared, &fonts, &mut view);
             ui.frame(root, Some(size), input, 0.016).unwrap();
         };
-        draw(mui::input::Input::default());
-        draw(mui::input::Input {
-            pointer: mui::input::PointerInput {
+        draw(morf::input::Input::default());
+        draw(morf::input::Input {
+            pointer: morf::input::PointerInput {
                 pos: Some(Point::new(20.0, 30.0)),
                 ..Default::default()
             },
-            wheel: mui::geometry::Vec2::new(0.0, 40.0),
+            wheel: morf::geometry::Vec2::new(0.0, 40.0),
             ..Default::default()
         });
-        draw(mui::input::Input::default());
+        draw(morf::input::Input::default());
         assert_eq!(view.mic_scroll, 1);
         assert!(ui.scene().unwrap().surface("mic-3").is_some());
         assert!(ui.scene().unwrap().surface("mic-0").is_none());
