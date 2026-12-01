@@ -10,9 +10,39 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use moose::prelude::*;
 use moose_core::custom_state::{PersistField, StateCursor};
+use moose_morf::{ParamIndex, TypedBridge};
 use relay_core::{Link, Playout, Role, Shared};
 
 pub(crate) use RelayParamsParamId as P;
+
+/// −60 dB, the meters' linear floor: signals at or below it never wake an idle editor.
+const METER_FLOOR: f32 = 0.001;
+
+const ALL_PARAMS: [P; 7] = [
+    P::Mode,
+    P::Output,
+    P::Input,
+    P::Quality,
+    P::MuteInput,
+    P::MuteOutput,
+    P::Passthrough,
+];
+
+impl ParamIndex for P {
+    const COUNT: usize = 7;
+
+    fn index(self) -> usize {
+        match self {
+            Self::Mode => 0,
+            Self::Output => 1,
+            Self::Input => 2,
+            Self::Quality => 3,
+            Self::MuteInput => 4,
+            Self::MuteOutput => 5,
+            Self::Passthrough => 6,
+        }
+    }
+}
 
 #[derive(ParamEnum, Debug)]
 pub enum Mode {
@@ -74,19 +104,34 @@ pub struct RelayParams {
     pub link: Session,
 }
 
+impl RelayParams {
+    /// A parameter's current normalized `[0.0, 1.0]` value as the host holds it.
+    pub(crate) fn normalized(&self, p: P) -> f64 {
+        match p {
+            P::Mode => f64::from(self.mode.index()) / 2.0,
+            P::Quality => f64::from(self.quality.index()) / 3.0,
+            P::MuteInput => f64::from(u8::from(self.mute_input.value())),
+            P::MuteOutput => f64::from(u8::from(self.mute_output.value())),
+            P::Passthrough => f64::from(u8::from(self.passthrough.value())),
+            P::Output => ui::db_to_unit(moose::params::FloatParamReadF32::value(&self.output)),
+            P::Input => ui::db_to_unit(moose::params::FloatParamReadF32::value(&self.input)),
+        }
+    }
+}
+
 /// The editor's and link's handle on [`Shared`]; saves room, password,
 /// direct host and the room's host key with the project.
 ///
 /// Also owns the instance's link thread, which outlives activations: the
 /// thread's stop flag is never cleared, so it is spawned once per instance.
-pub struct Session(pub Arc<Shared>, Arc<Mutex<Wire>>);
+pub struct Session(pub Arc<Shared>, Arc<Mutex<Wire>>, pub(crate) TypedBridge<P>);
 
 impl Default for Session {
     fn default() -> Self {
         let shared = Shared::new();
         shared.set_text(&shared.room, &relay_core::room_name());
         shared.set_text(&shared.host_key, &relay_core::random_key());
-        Self(shared, Arc::default())
+        Self(shared, Arc::default(), TypedBridge::new(4))
     }
 }
 
@@ -112,6 +157,7 @@ impl Session {
             wire.link = Some(Link::spawn(Arc::clone(&self.0), tx_out, rx_in));
             wire.parked = Some(RelayProcessor::new(
                 Arc::clone(&self.0),
+                self.2.clone(),
                 tx,
                 rx,
                 Arc::downgrade(&self.1),
@@ -127,7 +173,7 @@ impl Session {
             // Only after a processor was dropped without `deactivate`
             // (hot reload): play unlinked rather than fail activation.
             let ((tx, _), (_, rx)) = relay_core::rings();
-            RelayProcessor::new(Arc::clone(&self.0), tx, rx, Weak::new())
+            RelayProcessor::new(Arc::clone(&self.0), self.2.clone(), tx, rx, Weak::new())
         })
     }
 }
@@ -172,6 +218,7 @@ pub struct Relay;
 
 pub struct RelayProcessor {
     shared: Arc<Shared>,
+    bridge: TypedBridge<P>,
     tx: relay_core::rtrb::Producer<f32>,
     playout: Playout,
     left: Vec<f32>,
@@ -183,17 +230,21 @@ pub struct RelayProcessor {
     rate: u32,
     /// Where `deactivate` parks this processor for the next activation.
     home: Weak<Mutex<Wire>>,
+    /// Param edit count last synced into `bridge` for an open editor.
+    ui_epoch: u64,
 }
 
 impl RelayProcessor {
     fn new(
         shared: Arc<Shared>,
+        bridge: TypedBridge<P>,
         tx: relay_core::rtrb::Producer<f32>,
         rx: relay_core::rtrb::Consumer<f32>,
         home: Weak<Mutex<Wire>>,
     ) -> Self {
         Self {
             shared,
+            bridge,
             tx,
             playout: Playout::new(rx),
             left: Vec::new(),
@@ -202,6 +253,7 @@ impl RelayProcessor {
             dry: 1.0,
             rate: 48_000,
             home,
+            ui_epoch: 0,
         }
     }
 }
@@ -291,7 +343,7 @@ impl Plugin for Relay {
             }
         }
         let shared = &state.shared;
-        let input = [peak(l), peak(r)];
+        let (in_l, in_r) = (peak(l), peak(r));
         let dry = f32::from(role == Role::Off || params.passthrough.value());
         for ch in 0..outs {
             ramp(&mut buffer.output(ch)[..n], state.dry, dry);
@@ -310,9 +362,22 @@ impl Plugin for Relay {
             *rail = peak(o);
         }
         // A mono output shows on both rails.
-        shared
-            .peaks
-            .push([input[0], input[1], out[0], out[outs.saturating_sub(1)]]);
+        let (out_l, out_r) = (out[0], out[outs.saturating_sub(1)]);
+        shared.peaks.push([in_l, in_r, out_l, out_r]);
+        // Lock-free wake for an open morf-next editor via TypedBridge: zero allocs,
+        // zero blocking locks, and 0 Hz idle when params and meters are quiet.
+        let epoch = params.output.parameter_edit_epoch();
+        if epoch != state.ui_epoch {
+            for p in ALL_PARAMS {
+                state.bridge.set_from_host(p, params.normalized(p) as f32);
+            }
+            state.ui_epoch = epoch;
+        }
+        for (idx, level) in [in_l, in_r, out_l, out_r].into_iter().enumerate() {
+            state
+                .bridge
+                .push_meter(idx, if level > METER_FLOOR { level } else { 0.0 });
+        }
         state.gain = gain;
         state.dry = dry;
         ProcessStatus::Normal
@@ -425,11 +490,62 @@ moose::enable_rt_paranoid!();
 
 #[cfg(all(test, feature = "rt-paranoid"))]
 mod reset_realtime_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use moose_morf::{MorfEditor, ParentWindow};
+    use moose_test::{InputSource, assert_realtime_clean, driver};
+    use relay_core::Peak;
+
     #[test]
     fn reset_is_realtime_after_prepare() {
         moose_test::assert_reset_realtime::<moose::Lifecycle<super::Relay>, f32>(
             &super::RelayParams::default(),
             &moose::prelude::AudioConfig::new(48_000.0, 512),
         );
+    }
+
+    #[test]
+    fn process_and_bridge_wake_are_realtime_clean() {
+        // 1. Full plugin process() under rt-paranoid with param automation and non-zero audio.
+        assert_realtime_clean(|| {
+            driver!(PluginShell)
+                .duration(Duration::from_millis(40))
+                .input(InputSource::Constant(0.25))
+                .script(|s| {
+                    s.set_param(P::Output, 0.25);
+                    s.wait_ms(15);
+                    s.set_param(P::Input, 0.75);
+                    s.wait_ms(15);
+                })
+                .run();
+        });
+
+        // 2. TypedBridge param + meter wake with a live MorfEditor WakeHandle attached: zero alloc/free.
+        let params = Arc::new(RelayParams::default());
+        let view = ui::Relay::new(Arc::clone(&params), None);
+        let bridge = view.bridge().clone();
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            ui::SIZE.0,
+            ui::SIZE.1,
+            1.0,
+            "RELAY",
+            view,
+        )
+        .expect("open headless editor");
+        ed.attach_typed_bridge(&bridge);
+        let _ = ed.window_mut().wait_events_timeout(Some(0));
+
+        assert_realtime_clean(|| {
+            let _rt = moose_core::rt::RtSection::enter();
+            bridge.set_from_host(P::Output, 0.5);
+            bridge.push_meter(Peak::OutL as usize, 0.5);
+        });
+        assert!(
+            ed.window_mut().wait_events_timeout(Some(0)),
+            "audio-side TypedBridge updates must wake editor with zero allocations"
+        );
+        ed.close();
     }
 }

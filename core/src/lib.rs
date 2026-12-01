@@ -183,6 +183,8 @@ pub struct Shared {
     pub latency: AtomicU32,
     /// Block peaks: the audio thread pushes, the editor takes.
     pub peaks: Peaks,
+    /// Set while an editor is open: wakes it. Never lock blocking on the audio thread.
+    pub ui_wake: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     stop: AtomicBool,
 }
 
@@ -201,10 +203,18 @@ impl Shared {
 
     /// Replace one of the text settings and tell the link.
     pub fn set_text(&self, field: &Mutex<String>, value: &str) {
-        let mut guard = field.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard != value {
-            value.clone_into(&mut guard);
-            self.config.fetch_add(1, Relaxed);
+        let changed = {
+            let mut guard = field.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard != value {
+                value.clone_into(&mut guard);
+                self.config.fetch_add(1, Relaxed);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.wake_ui();
         }
     }
 
@@ -213,7 +223,29 @@ impl Shared {
     }
 
     pub fn set_net(&self, net: Net) {
-        self.net.store(net as u8, Relaxed);
+        if self.net.swap(net as u8, Relaxed) != net as u8 {
+            self.wake_ui();
+        }
+    }
+
+    /// Store `value` in a counter the editor shows; wake it on a change.
+    pub fn put(&self, field: &AtomicU32, value: u32) {
+        if field.swap(value, Relaxed) != value {
+            self.wake_ui();
+        }
+    }
+
+    /// Wake an open editor to redraw link state. Not for the audio thread:
+    /// it waits for the lock.
+    pub fn wake_ui(&self) {
+        if let Some(wake) = self
+            .ui_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            wake();
+        }
     }
 
     pub fn text(field: &Mutex<String>) -> String {

@@ -187,6 +187,7 @@ impl Session {
         } else {
             Net::Waiting
         });
+        shared.wake_ui();
         let (sock, host) = match role {
             Role::Off | Role::Room => return None,
             // Several instances on one machine each take the next port.
@@ -218,6 +219,7 @@ impl Session {
                 format!("{ip}:{port}")
             };
             *shared.address.lock().unwrap_or_else(|e| e.into_inner()) = address;
+            shared.wake_ui();
         }
         let room = crate::slug(&Shared::text(&shared.room));
         let tag = tag(&room, &Shared::text(&shared.password));
@@ -363,6 +365,8 @@ impl Session {
             Role::Share => {
                 self.peers.retain(|p| now - p.seen < PEER_TIMEOUT);
                 let mut talkers = shared.talkers.lock().unwrap();
+                // ponytail: wakes on sources joining or leaving only; a renamed source shows at the next wake.
+                let sources = talkers.len();
                 talkers.retain(|t| {
                     !t.id.starts_with("lan:")
                         || self.peers.iter().any(|p| t.id == format!("lan:{}", p.addr))
@@ -394,16 +398,18 @@ impl Session {
                     h.sync_talkers(&mut talkers);
                     let cap = shared.bitrate_cap.load(Relaxed);
                     h.set_cap(if cap == 0 { crate::MAX_BPS } else { cap });
-                    shared.bitrate.store(h.bitrate(), Relaxed);
+                    shared.put(&shared.bitrate, h.bitrate());
                     h.live()
                 });
                 if self.rtc.is_none() {
                     talkers.retain(|t| t.id.starts_with("lan:"));
                 }
+                let resized = talkers.len() != sources;
                 drop(talkers);
-                shared
-                    .peers
-                    .store((self.peers.len() + internet) as u32, Relaxed);
+                if resized {
+                    shared.wake_ui();
+                }
+                shared.put(&shared.peers, (self.peers.len() + internet) as u32);
                 shared.set_net(if !self.peers.is_empty() {
                     Net::Lan
                 } else if internet > 0 {
@@ -445,9 +451,9 @@ impl Session {
                 let mut internet = false;
                 if let (false, Some(g)) = (self.lan_selected(), self.guest.as_mut()) {
                     let cap = shared.bitrate_cap.load(Relaxed);
-                    shared.bitrate.store(
+                    shared.put(
+                        &shared.bitrate,
                         g.set_cap(if cap == 0 { crate::MAX_BPS } else { cap }),
-                        Relaxed,
                     );
                     if g.poll(now, shared.rate.load(Relaxed), rx) {
                         self.hello_sent = false;
@@ -461,7 +467,7 @@ impl Session {
                     }
                     internet = g.live();
                 }
-                shared.peers.store(u32::from(lan || internet), Relaxed);
+                shared.put(&shared.peers, u32::from(lan || internet));
                 if shared.net() != Net::RateMismatch || !lan {
                     shared.set_net(if lan {
                         Net::Lan
@@ -674,7 +680,12 @@ impl Session {
                     }
                     peer.primed = !peer.voice.is_empty();
                 }
+                // Return sources' meters: wake the editor while they show something.
+                let hot = talkers.iter().any(|t| t.peak.iter().any(|p| *p > 0.001));
                 drop(talkers);
+                if hot {
+                    shared.wake_ui();
+                }
                 if let Some(h) = self.rtc.as_mut() {
                     h.talk_back(n, rate, rx, &self.lan_mix);
                     h.audio(&self.samples[..n * CHANNELS], &self.lan_mix, rate, now);

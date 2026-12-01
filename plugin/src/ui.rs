@@ -1,18 +1,30 @@
-//! The editor: a compact charcoal panel. Room, password and link fields
-//! with their actions inside them on the left; input and output meters,
-//! each with its own fader, on the right.
+//! RELAY's editor, on morf-next v5: room and password fields, the connect
+//! switch, status, IN/OUT meters with gain faders, return-source strips and
+//! the about panel.
+//!
+//! Event-driven: the editor thread sleeps until OS input, or a wake from the
+//! audio thread (`TypedBridge<P>`: param moved or peak above meter floor) or
+//! the link thread (`Shared::ui_wake`: link state or talker changed). While
+//! something animates (meters fall, the live mark ripples, a typed name waits
+//! to settle) frames pace to the monitor's refresh rate; otherwise 0 Hz idle.
 
-use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::{self, Relaxed};
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use moose::morf::{Bridge, MorfEditor};
-use moose_core::editor::{Editor, IntoEditor};
-use morf::geometry::kurbo::Shape as _;
-use morf::prelude::*;
-use relay_core::{Net, Shared};
+use moose_core::editor::{Editor, PluginContext, RawWindowHandle};
+use moose_morf::{MorfEditor, ParamEdit, ParentWindow, TypedBridge, WakeHandle};
+use morf::font::Segment;
+use morf::geometry::Point;
+use morf::prelude::{
+    A11y, Align, Color, ColorStop, Draw, Edit, El, Font, Gradient, Justify, Len, Paint, Path, Rect,
+    Size, StrokeStyle, TextInputState, Ui, block, canvas, canvas_sized, col, row, spacer, stack,
+    text, text_input,
+};
+use relay_core::{Net, Peak, Shared};
 
 use crate::{P, RelayParams};
 
@@ -21,7 +33,7 @@ const BOLD: &[u8] = include_bytes!("../assets/barlow-700.ttf");
 const MONO: &[u8] = include_bytes!("../assets/martian-mono.ttf");
 const PIXEL: &[u8] = include_bytes!("../assets/silkscreen.ttf");
 const DEPARTURE: &[u8] = include_bytes!("../assets/departure-mono.ttf");
-/// Phosphor Bold, cut down to the glyphs below.
+/// Phosphor Bold, cut to the glyphs below.
 const ICONS: &[u8] = include_bytes!("../assets/phosphor-bold-relay.ttf");
 
 const COPY: char = '\u{E1CA}';
@@ -38,19 +50,23 @@ const MIC_OFF: char = '\u{E328}';
 const SPEAKER: char = '\u{E44A}';
 const SPEAKER_OFF: char = '\u{E45A}';
 
-const SIZE: (u32, u32) = (440, 156);
+/// Opening size and the smallest the host may shrink it to.
+pub(crate) const SIZE: (u32, u32) = (616, 218);
+pub(crate) const MIN_SIZE: (u32, u32) = (380, 150);
 /// Field height and corner.
-const H: f64 = 24.0;
-const STATUS_H: f64 = 14.0;
-const R: f64 = 4.0;
+const H: f32 = 24.0;
+const STATUS_H: f32 = 14.0;
+const R: f32 = 4.0;
 /// Meter floor, dB.
 const FLOOR: f32 = -60.0;
 /// Fader range, dB, as the params declare it.
-const GAIN: (f64, f64) = (-24.0, 12.0);
+const GAIN: (f32, f32) = (-24.0, 12.0);
 /// Width of an L/R meter pair and of the scale between pairs.
-const PAIR: f64 = 28.0;
-const SCALE: f64 = 24.0;
-const NAME_RAIL: f64 = 19.0;
+const PAIR: f32 = 28.0;
+const SCALE: f32 = 24.0;
+const NAME_RAIL: f32 = 19.0;
+/// How long a typed room or password waits before it is saved.
+const SETTLE: Duration = Duration::from_millis(300);
 
 // Matari's Signal palette, Oklch. The listen page uses the matching sRGB.
 const BG: Color = Color::oklch(0.1735, 0.002, 286.2); // #101011
@@ -66,30 +82,6 @@ const RED: Color = Color::oklch(0.647, 0.239, 22.0); // #ff2d46
 /// A meter's colour down its height, 0 dB at the top.
 const RAMP: [(f32, Color); 4] = [(0.0, RED), (0.15, YELLOW), (0.35, LIME), (1.0, LIME)];
 
-const STANDARD_THEME: Theme = Theme {
-    palette: Palette {
-        primary: Pigment::new(125.0, 0.2),
-        ..Palette::NEUTRAL
-    },
-    corners: Corners {
-        selector: R,
-        field: R,
-        box_: R,
-        concave: R,
-    },
-    text: 12.0,
-    ..Theme::DEFAULT
-};
-const PIXEL_THEME: Theme = Theme {
-    corners: Corners {
-        selector: 1.0,
-        field: 1.0,
-        box_: 1.0,
-        concave: 1.0,
-    },
-    ..STANDARD_THEME
-};
-
 struct Fonts {
     bold: Font,
     mono: Font,
@@ -97,7 +89,44 @@ struct Fonts {
     pixel_head: Font,
     departure: Font,
     icons: Font,
-    pixel: Cell<bool>,
+    /// Pixel style this frame (else Standard).
+    pixel: bool,
+}
+
+impl Fonts {
+    fn load() -> Self {
+        let load =
+            |name: &str, bytes: &[u8]| Font::from_bytes(name, bytes).expect("bundled font parses");
+        Self {
+            bold: load("Barlow Bold", BOLD),
+            mono: load("Martian Mono", MONO),
+            semibold: load("Barlow SemiBold", SEMIBOLD),
+            pixel_head: load("Silkscreen", PIXEL),
+            departure: load("Departure Mono", DEPARTURE),
+            icons: load("Phosphor", ICONS),
+            pixel: true,
+        }
+    }
+
+    fn mono(&self) -> &Font {
+        if self.pixel {
+            &self.departure
+        } else {
+            &self.mono
+        }
+    }
+
+    fn head(&self) -> &Font {
+        if self.pixel {
+            &self.pixel_head
+        } else {
+            &self.semibold
+        }
+    }
+
+    fn corner(&self) -> f32 {
+        if self.pixel { 1.0 } else { R }
+    }
 }
 
 /// One meter rail's ballistics, in dB.
@@ -111,6 +140,14 @@ struct Rail {
 }
 
 impl Rail {
+    fn new(now: Instant) -> Self {
+        Self {
+            shown: FLOOR,
+            hold: FLOOR,
+            held: now,
+        }
+    }
+
     fn animating(&self) -> bool {
         self.shown > FLOOR || self.hold > FLOOR
     }
@@ -137,6 +174,7 @@ struct TalkerState {
     muted: bool,
 }
 
+/// What the link thread and persistent UI preferences report, as last drawn.
 #[derive(PartialEq)]
 struct LinkState {
     hosting: bool,
@@ -151,86 +189,10 @@ struct LinkState {
     standard: bool,
 }
 
-/// What only the editor remembers.
-struct View {
-    about: bool,
-    mic_panel: bool,
-    /// When the editor opened: the clock for the mark's motion.
-    born: Instant,
-    show_password: bool,
-    show_address: bool,
-    copied: bool,
-    room: String,
-    password: String,
-    room_edit: Option<Instant>,
-    password_edit: Option<Instant>,
-    /// IN L, IN R, OUT L, OUT R.
-    rails: [Rail; 4],
-    mic_rails: HashMap<String, [Rail; 2]>,
-    mic_scroll: usize,
-    // ponytail: visible mic panels poll so strip counts catch up after resize.
-    // A Moose after_frame callback could replace this with one layout follow-up.
-    mic_open: bool,
-    live: bool,
-    dirty: bool,
-    link: Option<LinkState>,
-    /// Highest IN and OUT since the last reset, linear.
-    max: [f32; 2],
-    /// Block peaks taken from the audio thread, not yet drawn.
-    peaks: [f32; 4],
-    last: Instant,
-}
-
-impl Default for View {
-    fn default() -> Self {
-        let now = Instant::now();
-        let rail = Rail {
-            shown: FLOOR,
-            hold: FLOOR,
-            held: now,
-        };
-        Self {
-            about: false,
-            mic_panel: false,
-            born: now,
-            show_password: false,
-            show_address: false,
-            copied: false,
-            room: String::new(),
-            password: String::new(),
-            room_edit: None,
-            password_edit: None,
-            rails: [rail; 4],
-            mic_rails: HashMap::new(),
-            mic_scroll: 0,
-            mic_open: false,
-            live: false,
-            dirty: false,
-            link: None,
-            max: [0.0; 2],
-            peaks: [0.0; 4],
-            last: now,
-        }
-    }
-}
-
-impl View {
-    fn flags(&self) -> [bool; 5] {
-        [
-            self.about,
-            self.mic_panel,
-            self.show_password,
-            self.show_address,
-            self.copied,
-        ]
-    }
-
-    fn changed(&mut self, shared: &Shared, standard: bool) -> bool {
-        let dirty = std::mem::take(&mut self.dirty);
-        shared.peaks.take_into(&mut self.peaks);
-        let address = Shared::text(&shared.address);
+impl LinkState {
+    fn read(shared: &Shared, standard: bool) -> Self {
         let talkers = shared.talkers.lock().unwrap();
-        let link = LinkState {
+        Self {
             hosting: shared.hosting.load(Relaxed),
             net: shared.net(),
             config: shared.config.load(Relaxed),
@@ -238,7 +200,7 @@ impl View {
             rate: shared.rate.load(Relaxed),
             latency: shared.latency.load(Relaxed),
             bitrate: shared.bitrate.load(Relaxed),
-            address,
+            address: Shared::text(&shared.address),
             talkers: talkers
                 .iter()
                 .map(|t| TalkerState {
@@ -252,17 +214,151 @@ impl View {
                 })
                 .collect(),
             standard,
-        };
-        let changed = self.link.as_ref() != Some(&link);
-        self.link = Some(link);
-        changed
-            || dirty
-            || self.live
+        }
+    }
+}
+
+/// The editor's view: host state it reads plus what only it remembers.
+pub(crate) struct Relay {
+    params: Arc<RelayParams>,
+    shared: Arc<Shared>,
+    bridge: TypedBridge<P>,
+    /// `None` in headless tests: edits stay in `bridge` rather than forwarding to a DAW host.
+    ctx: Option<PluginContext>,
+    edit_buf: Vec<ParamEdit<P>>,
+    fonts: Fonts,
+    about: bool,
+    mic_panel: bool,
+    /// When the editor opened: the clock for the mark's motion.
+    born: Instant,
+    show_password: bool,
+    show_address: bool,
+    copied: bool,
+    room: String,
+    password: String,
+    room_edit: Option<Instant>,
+    password_edit: Option<Instant>,
+    /// IN L, IN R, OUT L, OUT R.
+    rails: [Rail; 4],
+    /// Last `TypedBridge` meter bits observed so a one-shot bridge push decays cleanly to 0 Hz.
+    last_bridge_meters: [u32; 4],
+    /// Block peaks taken from the audio thread, not yet drawn.
+    peaks: [f32; 4],
+    mic_rails: HashMap<String, [Rail; 2]>,
+    mic_scroll: usize,
+    note_scroll: usize,
+    live: bool,
+    link: Option<LinkState>,
+    epoch: u64,
+    /// Highest IN and OUT since the last reset, linear.
+    max: [f32; 2],
+    last: Instant,
+}
+
+impl Relay {
+    pub(crate) fn new(params: Arc<RelayParams>, ctx: Option<PluginContext>) -> Self {
+        let shared = Arc::clone(&params.link.0);
+        let bridge = params.link.2.clone();
+        let now = Instant::now();
+        Self {
+            room: Shared::text(&shared.room),
+            password: Shared::text(&shared.password),
+            params,
+            shared,
+            bridge,
+            ctx,
+            edit_buf: Vec::new(),
+            fonts: Fonts::load(),
+            peaks: [0.0; 4],
+            about: false,
+            mic_panel: false,
+            born: now,
+            show_password: false,
+            show_address: false,
+            copied: false,
+            room_edit: None,
+            password_edit: None,
+            rails: [Rail::new(now); 4],
+            last_bridge_meters: [0; 4],
+            mic_rails: HashMap::new(),
+            mic_scroll: 0,
+            note_scroll: 0,
+            live: false,
+            link: None,
+            epoch: u64::MAX,
+            max: [0.0; 2],
+            last: now,
+        }
+    }
+
+    pub(crate) fn bridge(&self) -> &TypedBridge<P> {
+        &self.bridge
+    }
+
+    /// A param's normalized value, as the host holds it.
+    fn value(&self, p: P) -> f64 {
+        self.params.normalized(p)
+    }
+
+    /// Forward queued `TypedBridge` automation brackets to the host context, if attached.
+    fn flush_edits(&mut self) {
+        if let Some(ctx) = &self.ctx {
+            self.edit_buf.clear();
+            self.bridge.drain_edits(&mut self.edit_buf);
+            for edit in self.edit_buf.drain(..) {
+                match edit {
+                    ParamEdit::Begin(p) => ctx.begin_edit(p),
+                    ParamEdit::Set(p, v) => ctx.set_param(p, f64::from(v)),
+                    ParamEdit::End(p) => ctx.end_edit(p),
+                }
+            }
+        }
+    }
+
+    /// One click's change: a complete gesture bracket through `TypedBridge`.
+    fn set(&mut self, p: P, normalized: f64) {
+        self.bridge.begin_edit(p);
+        self.bridge.set_param(p, normalized as f32);
+        self.bridge.end_edit(p);
+        self.flush_edits();
+    }
+
+    fn animating(&self) -> bool {
+        self.live
             || self.room_edit.is_some()
             || self.password_edit.is_some()
             || self.rails.iter().any(Rail::animating)
-            || self.mic_open
-            || self.peaks.iter().any(|&p| p != 0.0)
+            || self.mic_rails.values().flatten().any(Rail::animating)
+    }
+}
+
+impl morf::host::View for Relay {
+    fn build(&mut self, ui: &mut Ui) -> El {
+        build(ui, self)
+    }
+
+    fn changed(&mut self) -> bool {
+        let bridge_dirty = self.bridge.take_dirty();
+        let standard = *self.params.standard_ui.read().unwrap();
+        let link = LinkState::read(&self.shared, standard);
+        let epoch = self.params.output.parameter_edit_epoch();
+        let changed = bridge_dirty || self.link.as_ref() != Some(&link) || epoch != self.epoch;
+        (self.link, self.epoch) = (Some(link), epoch);
+        self.shared.peaks.take_into(&mut self.peaks);
+        changed || self.peaks.iter().any(|&p| p != 0.0)
+    }
+
+    fn wants_frame(&self) -> bool {
+        self.animating()
+    }
+
+    fn cancel(&mut self, _ui: &mut Ui) {
+        self.bridge.cancel_active_edits();
+        self.flush_edits();
+    }
+
+    fn min_size(&self) -> Size {
+        Size::new(MIN_SIZE.0 as f32, MIN_SIZE.1 as f32)
     }
 }
 
@@ -270,204 +366,220 @@ fn db(linear: f32) -> f32 {
     20.0 * linear.max(1e-6).log10()
 }
 
+pub(crate) fn db_to_unit(db: f32) -> f64 {
+    f64::from((db - GAIN.0) / (GAIN.1 - GAIN.0)).clamp(0.0, 1.0)
+}
+
 /// How far down a rail `db` sits, 0 at the top.
 fn depth(db: f32) -> f32 {
     (db / FLOOR).clamp(0.0, 1.0)
 }
 
-fn load(bytes: &'static [u8]) -> Font {
-    Font::new(bytes).expect("bundled font parses")
+fn solid(c: Color) -> Paint {
+    Paint::Solid(c.to_linear_rgba().to_array())
 }
 
-/// Parsed on the first frame, not when the host makes the plugin.
-fn load_fonts() -> Fonts {
-    Fonts {
-        bold: load(BOLD),
-        mono: load(MONO),
-        semibold: load(SEMIBOLD),
-        pixel_head: load(PIXEL),
-        departure: load(DEPARTURE),
-        icons: load(ICONS),
-        pixel: Cell::new(true),
+fn stroke(width: f32) -> StrokeStyle {
+    StrokeStyle {
+        width,
+        ..StrokeStyle::default()
     }
 }
 
-pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
-    let mut config = morf::diagnostics::Config::new("relay", env!("CARGO_PKG_VERSION"));
-    config.build = option_env!("APP_GIT_REVISION").unwrap_or("unknown").into();
-    config.morf_revision = "41084a94dc9e811bb4955cd34b94cedcdc82efaa".into();
-    let reporter = morf::diagnostics::Reporter::start(config)
-        .inspect_err(|error| eprintln!("RELAY MORF reporting: {error}"))
-        .ok();
-    let shared = Arc::clone(&params.link.0);
-    let settings = Arc::clone(&params);
-    let mut fonts = None;
-    let view = Arc::new(Mutex::new(View {
-        room: Shared::text(&shared.room),
-        password: Shared::text(&shared.password),
-        ..View::default()
-    }));
-    let polled_view = Arc::clone(&view);
-    let polled_shared = Arc::clone(&shared);
-    let polled_settings = Arc::clone(&settings);
-    // `build` sets the theme and font every frame.
-    let new_ui = || Ui::new(PIXEL_THEME);
-    let mut editor = MorfEditor::new_lazy(params, SIZE, new_ui, move |ui, bridge| {
-        let _reporter = &reporter;
-        build(
-            ui,
-            bridge,
-            &shared,
-            &settings.standard_ui,
-            fonts.get_or_insert_with(load_fonts),
-            &mut view.lock().unwrap(),
-        )
-    })
-    .resizable((380, 150))
-    // Moose polls parameter changes; Relay adds link changes and unfinished animation.
-    .changed(move || {
-        polled_view
-            .lock()
-            .unwrap()
-            .changed(&polled_shared, *polled_settings.standard_ui.read().unwrap())
-    });
-    let _ = editor.set_size(616, 218);
-    editor.into_editor()
+fn named(el: El, name: impl Into<String>, role: &str) -> El {
+    el.a11y(A11y::new(name, role)).focusable()
 }
 
-/// An icon centred in a field-high square, so its inset is the same on
-/// every side.
-fn glyph(fonts: &Fonts, c: char, ink: Color) -> El {
-    row([icon(c).font(fonts.icons.clone()).text_size(12.0).fill(ink)])
-        .justify(Justify::Center)
-        .center()
-        .size(H, H)
+/// `text`'s outline at `size` px, baseline at y = 0, and its ink box.
+fn outline(font: &Font, text: &str, size: f32) -> Option<(Path, morf::geometry::Rect)> {
+    let face = font.face.as_deref()?;
+    let s = size / f32::from(face.units_per_em.max(1));
+    let mut path = Path::new();
+    for g in face.shape_text(text, size, &[]) {
+        let Ok(o) = face.outline_glyph(g.glyph_id) else {
+            continue;
+        };
+        let at = |p: morf::font::Point| Point::new(g.x_offset + p.x * s, -p.y * s);
+        for c in &o.contours {
+            path.move_to(at(c.start));
+            for seg in &c.segments {
+                match *seg {
+                    Segment::Line { to } => path.line_to(at(to)),
+                    Segment::Quad { ctrl, to } => path.quad_to(at(ctrl), at(to)),
+                };
+            }
+            path.close();
+        }
+    }
+    let b = path.bounds();
+    (b.w > 0.0 && b.h > 0.0).then_some((path, b))
+}
+
+/// An icon centred on its ink, not its line box, in a `side` square.
+fn glyph(fonts: &Fonts, c: char, ink: Color, side: f32) -> El {
+    let font = fonts.icons.clone();
+    canvas_sized(move |r: Rect| {
+        let Some((path, b)) = outline(&font, &c.to_string(), 12.0) else {
+            return vec![];
+        };
+        let (dx, dy) = (r.x + (r.w - b.w) / 2.0 - b.x, r.y + (r.h - b.h) / 2.0 - b.y);
+        vec![Draw::fill(
+            path.map_points(|p| Point::new(p.x + dx, p.y + dy)),
+            solid(ink),
+        )]
+    })
+    .size(side, side)
 }
 
 /// An icon button at a field's right end.
 fn action(ui: &Ui, fonts: &Fonts, id: &'static str, c: char, label: &str) -> (El, bool) {
-    let r = ui.get(id);
-    let el = glyph(fonts, c, if r.hovered { TEXT } else { DIM })
-        .a11y(A11y::Button)
-        .named(label)
-        .focusable()
-        .id(id);
-    (el, r.clicked_with(Button::Primary))
+    let ink = if ui.hovered(id) { TEXT } else { DIM };
+    (
+        named(glyph(fonts, c, ink, H), label, "button").id(id),
+        ui.clicked(id),
+    )
 }
 
 /// A field: leading icon, the body, then its action, all in one box.
 fn field(fonts: &Fonts, c: char, body: El, action: El) -> El {
-    row([glyph(fonts, c, DIM), body.grow(1.0), action])
-        .center()
+    row([glyph(fonts, c, DIM, H), body.grow(1.0), action])
+        .align(Align::Center)
         .h(H)
-        .radius(corner(fonts))
+        .radius(fonts.corner())
         .fill(FIELD)
 }
 
-/// A one-line text input without its own chrome, to sit in a [`field`];
-/// a `secret` one shows dots.
-fn bare(ui: &mut Ui, id: &str, value: &mut String, secret: bool) -> Response {
-    let opts = TextOpts {
-        flush: true,
-        secret,
-        ..TextOpts::default()
-    };
-    let r = text_edit(ui, id, value, opts);
-    Response {
-        el: r.el.fill(FIELD).radius(0.0).h(H - 4.0),
-        changed: r.changed.changed,
-    }
-}
+/// Room names and passwords are short; the cap also bounds what a bad paste can store.
+const FIELD_MAX_CHARS: usize = 64;
 
-fn mono(fonts: &Fonts, s: String, size: f64, ink: Color) -> El {
-    let font = if fonts.pixel.get() {
-        &fonts.departure
-    } else {
-        &fonts.mono
-    };
-    text(s).font(font.clone()).text_size(size).fill(ink)
-}
-
-fn corner(fonts: &Fonts) -> f64 {
-    if fonts.pixel.get() { 1.0 } else { R }
-}
-
-fn build(
+/// A one-line input without its own chrome, to sit in a [`field`]; a
+/// `secret` one shows dots. Returns whether it changed and whether Enter
+/// was pressed.
+fn bare(
     ui: &mut Ui,
-    bridge: &mut Bridge<RelayParams>,
-    shared: &Shared,
-    standard_ui: &RwLock<bool>,
     fonts: &Fonts,
-    view: &mut View,
-) -> El {
-    let flags = view.flags();
-    view.mic_open = false;
-    let pixel = !*standard_ui.read().unwrap();
-    fonts.pixel.set(pixel);
-    ui.set_theme(if pixel { PIXEL_THEME } else { STANDARD_THEME });
-    ui.set_font(Some(if pixel {
-        fonts.departure.clone()
-    } else {
-        fonts.semibold.clone()
-    }));
+    id: &str,
+    value: &mut String,
+    secret: bool,
+) -> (El, bool, bool) {
+    // State saved before the cap existed can hold pasted binary junk; clean it once on load.
+    if value.chars().count() > FIELD_MAX_CHARS
+        || value.chars().any(|c| c.is_control() || c == '\u{FFFD}')
+    {
+        *value = value
+            .chars()
+            .filter(|&c| !c.is_control() && c != '\u{FFFD}')
+            .take(FIELD_MAX_CHARS)
+            .collect();
+    }
+    let r = text_input(ui, id, value, "");
+    let submitted = ui.local::<TextInputState>(id).submitted;
+    let el =
+        r.el.secret(secret)
+            .max_len(FIELD_MAX_CHARS)
+            .el()
+            .fill(FIELD)
+            .stroke(FIELD, 0.0)
+            .radius(0.0)
+            .h(H - 4.0)
+            .font(fonts.mono().clone())
+            .text_size(11.0);
+    (el, r.changed, submitted)
+}
+
+fn mono(fonts: &Fonts, s: impl Into<String>, size: f32, ink: Color) -> El {
+    text(s).font(fonts.mono().clone()).text_size(size).fill(ink)
+}
+
+/// `el` placed `t` of the way down a full-height column.
+fn at(t: f32, el: El) -> El {
+    col([spacer().grow(t), el, spacer().grow(1.0 - t)])
+        .align(Align::Stretch)
+        .w(Len::Pct(100.0))
+        .h(Len::Pct(100.0))
+}
+
+fn build(ui: &mut Ui, v: &mut Relay) -> El {
+    let pixel = !*v.params.standard_ui.read().unwrap();
+    v.fonts.pixel = pixel;
+    ui.set_default_font(
+        if pixel {
+            v.fonts.departure.clone()
+        } else {
+            v.fonts.semibold.clone()
+        }
+        .with_size(12.0),
+    );
+    let shared = Arc::clone(&v.shared);
+    let now = Instant::now();
     let mut enter_room = false;
 
-    let now = Instant::now();
-    if view.room_edit.is_none() {
-        view.room = Shared::text(&shared.room);
+    // Room: saved once typing settles, or on Enter.
+    if v.room_edit.is_none() {
+        v.room = Shared::text(&shared.room);
     }
-    let Response { el: input, changed } = bare(ui, "room", &mut view.room, false);
+    let (input, changed, enter) = bare(ui, &v.fonts, "room", &mut v.room, false);
     if changed {
-        view.room_edit = Some(now);
+        v.room_edit = Some(now);
     }
-    if view.room_edit.is_some_and(|at| {
-        now.duration_since(at) >= Duration::from_millis(300)
-            || ui.keys("room").iter().any(|k| k.key == Key::Enter)
-    }) {
-        shared.set_text(&shared.room, &view.room);
-        enter_room = !relay_core::slug(&view.room).is_empty();
-        view.room_edit = None;
+    if v.room_edit
+        .is_some_and(|t| enter || now.duration_since(t) >= SETTLE)
+    {
+        shared.set_text(&shared.room, &v.room);
+        enter_room = !relay_core::slug(&v.room).is_empty();
+        v.room_edit = None;
     }
-    let (dice, roll) = action(ui, fonts, "roll", DICE, "New room name");
+    let (dice, roll) = action(ui, &v.fonts, "roll", DICE, "New room name");
     if roll {
-        view.room = relay_core::room_name();
-        shared.set_text(&shared.room, &view.room);
-        enter_room = !relay_core::slug(&view.room).is_empty();
-        view.room_edit = None;
+        v.room = relay_core::room_name();
+        shared.set_text(&shared.room, &v.room);
+        enter_room = !relay_core::slug(&v.room).is_empty();
+        v.room_edit = None;
     }
-    let room = view.room.clone();
-    let mut rows = vec![field(fonts, HASH, input, dice)];
+    let mut rows = vec![field(&v.fonts, HASH, input, dice)];
 
-    if view.password_edit.is_none() {
-        view.password = Shared::text(&shared.password);
+    // Password, the same; the eye shows it.
+    if v.password_edit.is_none() {
+        v.password = Shared::text(&shared.password);
     }
-    let show = view.show_password;
-    let Response { el: input, changed } = bare(ui, "pass", &mut view.password, !show);
+    v.show_password ^= ui.clicked("pass-eye");
+    let show = v.show_password;
+    let (input, changed, enter) = bare(ui, &v.fonts, "pass", &mut v.password, !show);
     if changed {
-        view.password_edit = Some(now);
+        v.password_edit = Some(now);
     }
-    if view.password_edit.is_some_and(|at| {
-        now.duration_since(at) >= Duration::from_millis(300)
-            || ui.keys("pass").iter().any(|k| k.key == Key::Enter)
-    }) {
-        shared.set_text(&shared.password, &view.password);
-        view.password_edit = None;
+    if v.password_edit
+        .is_some_and(|t| enter || now.duration_since(t) >= SETTLE)
+    {
+        shared.set_text(&shared.password, &v.password);
+        v.password_edit = None;
     }
-    let (eye, toggle) = action(
+    let eye_label = if show {
+        "Hide password"
+    } else {
+        "Show password"
+    };
+    let (eye, _) = action(
         ui,
-        fonts,
+        &v.fonts,
         "pass-eye",
         if show { EYE_OFF } else { EYE },
-        if show {
-            "Hide password"
-        } else {
-            "Show password"
-        },
+        eye_label,
     );
-    view.show_password ^= toggle;
-    rows.push(field(fonts, LOCK, input, eye));
+    rows.push(field(&v.fonts, LOCK, input, eye));
 
-    let connected = bridge.value(P::Mode) > 0.0 || enter_room;
+    // Off / Connect. Entering a room connects.
+    let mode = v.value(P::Mode);
+    let mut next_mode = if enter_room { 0.5 } else { mode };
+    for (i, name) in ["Off", "Connect"].into_iter().enumerate() {
+        if ui.clicked(name) {
+            next_mode = i as f64 / 2.0;
+        }
+    }
+    if next_mode != mode {
+        v.set(P::Mode, next_mode);
+    }
+    let connected = next_mode > 0.0;
     let picked = if !connected {
         0
     } else if shared.hosting.load(Relaxed) {
@@ -475,141 +587,130 @@ fn build(
     } else {
         2
     };
-    let mode = bridge.bind(ui, P::Mode, |ui, _, v| {
-        if enter_room {
-            *v = 0.5;
-        }
-        let segments: Vec<El> = ["Off", "Connect"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let r = ui.get(name);
-                if r.clicked_with(Button::Primary) {
-                    *v = i as f64 / 2.0;
-                }
-                let (bg, fg) = match ((i == 1) == connected, r.hovered) {
-                    (true, _) => (LIME, ON_LIME),
-                    (false, true) => (HOT, TEXT),
-                    (false, false) => (FIELD, DIM),
-                };
-                row([text(name)
-                    .font(if pixel {
-                        fonts.pixel_head.clone()
-                    } else {
-                        fonts.semibold.clone()
-                    })
-                    .text_size(if pixel { 9.0 } else { 10.5 })
-                    .fill(fg)])
-                .justify(Justify::Center)
-                .center()
+    let segments: Vec<El> = ["Off", "Connect"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let (bg, fg) = match ((i == 1) == connected, ui.hovered(name)) {
+                (true, _) => (LIME, ON_LIME),
+                (false, true) => (HOT, TEXT),
+                (false, false) => (FIELD, DIM),
+            };
+            let label = text(name)
+                .font(v.fonts.head().clone())
+                .text_size(if pixel { 9.0 } else { 10.5 })
+                .fill(fg);
+            named(row([label]).center(), name, "button")
                 .size(if i == 1 { 56.0 } else { 42.0 }, 18.0)
-                .radius((corner(fonts) - 1.0).max(0.0))
+                .radius((v.fonts.corner() - 1.0).max(0.0))
                 .fill(bg)
-                .a11y(A11y::Button)
-                .named(name)
-                .focusable()
                 .id(name)
-            })
-            .collect();
-        row(segments)
-            .gap(2.0)
-            .pad(2.0)
-            .radius(corner(fonts))
-            .fill(FIELD)
-    });
+        })
+        .collect();
+    let mode_switch = row(segments)
+        .gap(2.0)
+        .pad(2.0)
+        .radius(v.fonts.corner())
+        .fill(FIELD);
 
     let peers = shared.peers.load(Relaxed);
     // Internet bitrate over its live ceiling. Join controls return audio.
     let quality = if picked == 0 {
         spacer()
     } else {
-        bridge.bind(ui, P::Quality, |ui, id, v| {
-            let r = ui.get(&id);
-            let mut step = (*v * 3.0).round() as usize % 4;
-            if r.clicked_with(Button::Primary) {
-                step = (step + 1) % 4;
-                *v = step as f64 / 3.0;
-            }
-            let cap = [510, 192, 128, 64][step];
-            let label = if shared.net() == Net::Internet {
-                format!("{}/{cap}k", shared.bitrate.load(Relaxed) / 1000)
-            } else {
-                format!("{cap}k")
-            };
-            mono(fonts, label, 9.0, if r.hovered { TEXT } else { DIM })
-                .a11y(A11y::Button)
-                .named(if picked == 2 {
-                    "Return audio quality ceiling"
-                } else {
-                    "Internet quality ceiling"
-                })
-                .focusable()
-                .id(id)
-        })
+        let step = (v.value(P::Quality) * 3.0).round() as usize % 4;
+        let step = if ui.clicked("quality") {
+            let next = (step + 1) % 4;
+            v.set(P::Quality, next as f64 / 3.0);
+            next
+        } else {
+            step
+        };
+        let cap = [510, 192, 128, 64][step];
+        let label = if shared.net() == Net::Internet {
+            format!("{}/{cap}k", shared.bitrate.load(Relaxed) / 1000)
+        } else {
+            format!("{cap}k")
+        };
+        let name = if picked == 2 {
+            "Return audio quality ceiling"
+        } else {
+            "Internet quality ceiling"
+        };
+        named(
+            mono(
+                &v.fonts,
+                label,
+                9.0,
+                if ui.hovered("quality") { TEXT } else { DIM },
+            ),
+            name,
+            "button",
+        )
+        .id("quality")
     };
+
     let tail = if picked == 1 {
-        let slug = relay_core::slug(&room);
+        let slug = relay_core::slug(&v.room);
         let url = format!("https://{}/{slug}", relay_core::SITE);
-        let icon = if view.copied { CHECK } else { COPY };
-        let (copy, clicked) = action(ui, fonts, "copy", icon, "Copy link");
-        if clicked {
+        if ui.clicked("copy") {
             ui.set_clipboard(url.clone());
-            view.copied = true;
+            v.copied = true;
         }
-        let r = ui.get("link");
-        if r.clicked_with(Button::Primary) {
+        let (copy, _) = action(
+            ui,
+            &v.fonts,
+            "copy",
+            if v.copied { CHECK } else { COPY },
+            "Copy link",
+        );
+        if ui.clicked("link") {
             open(&url);
         }
+        let hot = if ui.hovered("link") { LIME } else { TEXT };
         let link = if pixel {
-            text("OPEN LISTEN PAGE")
-                .font(fonts.pixel_head.clone())
+            row([text("OPEN LISTEN PAGE")
+                .font(v.fonts.pixel_head.clone())
                 .text_size(9.0)
-                .fill(if r.hovered { LIME } else { TEXT })
+                .fill(hot)])
         } else {
-            row![
+            row([
                 text(format!("{}/", relay_core::SITE))
                     .text_size(11.0)
                     .fill(DIM),
-                text(slug)
-                    .text_size(11.0)
-                    .fill(if r.hovered { LIME } else { TEXT }),
-            ]
-        }
-        .a11y(A11y::Button)
-        .named("Open the listen page")
-        .focusable()
-        .id("link");
-        rows.push(field(fonts, LINK, link, copy));
+                text(slug).text_size(11.0).fill(hot),
+            ])
+        };
+        let link = named(link.align(Align::Center), "Open the listen page", "button").id("link");
+        rows.push(field(&v.fonts, LINK, link, copy));
 
         // The LAN address rides in the status line, hidden until asked.
+        v.show_address ^= ui.clicked("lan");
         let mut address = Shared::text(&shared.address);
-        if !view.show_address {
+        if !v.show_address {
             address = address
                 .chars()
                 .map(|c| if c.is_ascii_hexdigit() { '•' } else { c })
                 .collect();
         }
-        let r = ui.get("lan");
-        view.show_address ^= r.clicked_with(Button::Primary);
-        let lan = row![
-            glyph(fonts, WIFI, DIM).size(STATUS_H, STATUS_H),
-            mono(fonts, address, 9.0, if r.hovered { TEXT } else { DIM }).id("lan-address"),
-        ]
-        .center()
-        .a11y(A11y::Button)
-        .named("LAN address")
-        .focusable()
-        .id("lan");
-        row![quality, lan].gap(8.0).center()
+        let ink = if ui.hovered("lan") { TEXT } else { DIM };
+        let lan = row([
+            glyph(&v.fonts, WIFI, DIM, STATUS_H),
+            mono(&v.fonts, address, 9.0, ink),
+        ])
+        .align(Align::Center);
+        row([quality, named(lan, "LAN address", "button").id("lan")])
+            .gap(8.0)
+            .align(Align::Center)
     } else if picked == 2 {
         let latency = if peers > 0 {
             let rate = f64::from(shared.rate.load(Relaxed).max(1));
             let ms = f64::from(shared.latency.load(Relaxed)) * 1000.0 / rate;
-            mono(fonts, format!("{ms:.1} ms"), 9.0, DIM)
+            mono(&v.fonts, format!("{ms:.1} ms"), 9.0, DIM)
         } else {
             spacer()
         };
-        row![quality, latency].gap(8.0).center()
+        row([quality, latency]).gap(8.0).align(Align::Center)
     } else {
         spacer()
     };
@@ -629,317 +730,249 @@ fn build(
     };
 
     // The mark and wordmark open the about panel.
-    if ui.get("about").clicked_with(Button::Primary) {
-        view.about = !view.about;
-        view.mic_panel = false;
+    if ui.clicked("about") {
+        v.about = !v.about;
+        v.mic_panel = false;
     }
-    let t = view.born.elapsed().as_secs_f64();
+    let t = v.born.elapsed().as_secs_f32();
     let live = lit == LIME;
-    view.live = live;
+    v.live = live;
     let sources = shared.talkers.lock().unwrap().len();
     let talk = if picked == 1 {
-        if ui.get("mics").clicked_with(Button::Primary) {
-            view.mic_panel = !view.mic_panel;
-            view.about = false;
+        if ui.clicked("mics") {
+            v.mic_panel = !v.mic_panel;
+            v.about = false;
         }
-        row![
-            icon(SPEAKER)
-                .font(fonts.icons.clone())
-                .text_size(12.0)
-                .fill(if sources > 0 || view.mic_panel {
-                    LIME
-                } else {
-                    DIM
-                }),
-            text(if sources > 0 {
-                sources.to_string()
-            } else {
-                String::new()
-            })
-            .text_size(10.0)
-            .fill(TEXT),
-        ]
+        let ink = if sources > 0 || v.mic_panel {
+            LIME
+        } else {
+            DIM
+        };
+        let count = if sources > 0 {
+            sources.to_string()
+        } else {
+            String::new()
+        };
+        let el = row([
+            glyph(&v.fonts, SPEAKER, ink, STATUS_H),
+            text(count).text_size(10.0).fill(TEXT),
+        ])
         .gap(2.0)
-        .center()
-        .h(H)
-        .a11y(A11y::Button)
-        .named("Audio source levels")
-        .focusable()
-        .id("mics")
+        .align(Align::Center)
+        .h(H);
+        named(el, "Audio source levels", "button").id("mics")
     } else {
-        spacer().w(0.0)
+        spacer().w(0.0).grow(0.0)
     };
-    let brand = row![
-        canvas(move |_| mark(t, live, pixel)).size(18.0, 18.0),
-        text("RELAY")
-            .font(if pixel {
-                fonts.pixel_head.clone()
-            } else {
-                fonts.bold.clone()
-            })
-            .text_size(if pixel { 12.0 } else { 14.0 })
-            .fill(TEXT),
-    ]
-    .gap(5.0)
-    .center()
-    .a11y(A11y::Button)
-    .named("RELAY changelog and settings")
-    .focusable()
-    .id("about");
-    let body = if view.about {
-        about(ui, standard_ui, fonts)
-    } else if picked == 1 && view.mic_panel {
-        microphones(ui, shared, fonts, view)
+    let wordmark = text("RELAY")
+        .font(if pixel {
+            v.fonts.pixel_head.clone()
+        } else {
+            v.fonts.bold.clone()
+        })
+        .text_size(if pixel { 12.0 } else { 14.0 })
+        .fill(TEXT);
+    let brand = row([canvas(mark(t, live, pixel)).size(18.0, 18.0), wordmark])
+        .gap(5.0)
+        .align(Align::Center);
+    let brand = named(brand, "RELAY changelog and settings", "button").id("about");
+
+    let body = if v.about {
+        about(ui, &v.params.standard_ui, &v.fonts, &mut v.note_scroll)
+    } else if picked == 1 && v.mic_panel {
+        microphones(ui, v)
     } else {
-        col([
-            col(rows).gap(4.0).shrink(0.0),
-            row![
-                block(6.0, 6.0)
-                    .radius(3.0)
-                    .fill(lit)
-                    .shrink(0.0)
-                    .id("status-dot"),
-                text(status)
-                    .text_size(10.5)
-                    .fill(TEXT)
-                    .shrink(0.0)
-                    .id("status-text"),
-                spacer().grow(1.0),
-                tail,
-            ]
-            .gap(6.0)
-            .center()
-            .min_h(STATUS_H)
-            .shrink(0.0)
-            .id("status-row"),
+        let status = row([
+            block(6.0, 6.0).radius(3.0).fill(lit).id("status-dot"),
+            text(status).text_size(10.5).fill(TEXT).id("status-text"),
+            spacer(),
+            tail,
         ])
         .gap(6.0)
-        .justify(Justify::SpaceBetween)
-        .min_h(0.0)
+        .align(Align::Center)
+        .min_h(STATUS_H)
+        .id("status-row");
+        col([col(rows).gap(4.0).align(Align::Stretch), status])
+            .gap(6.0)
+            .align(Align::Stretch)
+            .justify(Justify::SpaceBetween)
+            .basis(0.0)
+            .grow(1.0)
+    };
+    let top = row([brand, spacer(), talk, mode_switch])
+        .gap(6.0)
+        .align(Align::Center)
+        .h(H);
+    let left = col([top, body])
+        .gap(6.0)
+        .align(Align::Stretch)
+        .min_w(0.0)
         .basis(0.0)
         .grow(1.0)
-    };
-    let left = col([
-        row![brand, spacer().grow(1.0), talk, mode]
-            .gap(6.0)
-            .center()
-            .h(H)
-            .shrink(0.0),
-        body,
-    ])
-    .gap(6.0)
-    .min_w(0.0)
-    .basis(0.0)
-    .grow(1.0)
-    .clip();
+        .clip();
 
-    let meters = meters(ui, bridge, shared, fonts, view);
-    let root = row([left, meters]).gap(12.0).pad(10.0).fill(BG);
-    // Some actions change a flag after constructing its label or input this frame.
-    view.dirty |= flags != view.flags();
-    root
+    let meters = meters(ui, v);
+    if v.copied && picked != 1 {
+        v.copied = false;
+    }
+    row([left, meters])
+        .gap(12.0)
+        .pad(10.0)
+        .align(Align::Stretch)
+        .fill(BG)
+        .w(Len::Fill)
+        .h(Len::Fill)
 }
 
 /// One narrow channel per return source, mixed on the network thread.
-fn microphones(ui: &mut Ui, shared: &Shared, fonts: &Fonts, view: &mut View) -> El {
-    view.mic_open = true;
+fn microphones(ui: &mut Ui, v: &mut Relay) -> El {
+    let shared = Arc::clone(&v.shared);
     let mut talkers = shared.talkers.lock().unwrap();
     let now = Instant::now();
-    let dt = now.duration_since(view.last).as_secs_f32().min(0.1);
-    view.mic_rails
+    let dt = now.duration_since(v.last).as_secs_f32().min(0.1);
+    v.mic_rails
         .retain(|id, _| talkers.iter().any(|t| &t.id == id));
-    let panel_w = ui
-        .scene()
-        .and_then(|s| s.surface("microphones"))
-        .map_or(328.0, |s| s.frame.size.width);
+    let panel_w = ui.rect("microphones").map_or(328.0, |r| r.w);
     let strip_w = PAIR + NAME_RAIL + 2.0 + 8.0;
     let visible = ((panel_w + 4.0) / (strip_w + 4.0)).floor().max(1.0) as usize;
     let max_scroll = talkers.len().saturating_sub(visible);
-    if let Some(wheel) = ui.wheel("microphones") {
-        let delta = if wheel.y.abs() > wheel.x.abs() {
-            wheel.y
-        } else {
-            wheel.x
-        };
-        if delta > 0.0 {
-            view.mic_scroll = view.mic_scroll.saturating_add(1);
-        } else if delta < 0.0 {
-            view.mic_scroll = view.mic_scroll.saturating_sub(1);
-        }
+    let wheel = ui.wheel_over("microphones");
+    let delta = if wheel.y.abs() > wheel.x.abs() {
+        wheel.y
+    } else {
+        wheel.x
+    };
+    if delta > 0.0 {
+        v.mic_scroll = v.mic_scroll.saturating_add(1);
+    } else if delta < 0.0 {
+        v.mic_scroll = v.mic_scroll.saturating_sub(1);
     }
-    view.mic_scroll = view.mic_scroll.min(max_scroll);
-    let strips: Vec<El> = talkers
-        .iter_mut()
-        .skip(view.mic_scroll)
-        .take(visible)
-        .map(|t| {
-            let id = format!("mic-{}", t.id);
-            let label = if t.name.is_empty() {
-                format!("Listener {}", t.slot)
-            } else {
-                t.name.clone()
-            };
-            let mut gain = f64::from(t.gain_db);
-            let extent = ui
-                .scene()
-                .and_then(|s| s.surface(&id))
-                .map_or(40.0, |s| s.frame.size.height)
-                .max(1.0);
-            if ui.get(&id).pressed
-                && let Some(p) = ui.local(&id)
-            {
-                let unit = 1.0 - p.y / extent;
-                gain = GAIN.0 + unit.clamp(0.0, 1.0) * (GAIN.1 - GAIN.0);
-            }
-            ui.drag(&id, &mut gain, GAIN.0..=GAIN.1, extent, true);
-            if ui.double_click(&id) {
-                gain = 0.0;
-            }
-            if gain != f64::from(t.gain_db) {
-                t.gain_db = gain as f32;
-            }
+    v.mic_scroll = v.mic_scroll.min(max_scroll);
 
-            let mute_id = format!("mute-{}", t.id);
-            if ui.get(&mute_id).clicked_with(Button::Primary) {
-                t.muted = !t.muted;
-            }
-            let meter = view.mic_rails.entry(t.id.clone()).or_insert(
-                [Rail {
-                    shown: FLOOR,
-                    hold: FLOOR,
-                    held: now,
-                }; 2],
-            );
-            for (rail, peak) in meter.iter_mut().zip(std::mem::take(&mut t.peak)) {
-                rail.feed(peak, now, dt);
-            }
-            let handle = row([block(0.0, 3.0).grow(1.0).radius(1.5).fill(if t.muted {
-                DIM
-            } else if gain > 0.0 {
-                RED
-            } else {
-                TEXT
-            })])
-            .pad(1.0)
-            .radius(2.5)
-            .fill(BG);
-            let position = 1.0 - ((gain - GAIN.0) / (GAIN.1 - GAIN.0)) as f32;
-            let level = if t.stereo {
-                row![rail(meter[0], t.muted), rail(meter[1], t.muted)]
-                    .gap(1.0)
-                    .w(PAIR)
-            } else {
-                rail(meter[0], t.muted).w(PAIR)
-            };
-            let zero = at(
-                1.0 / 3.0,
-                block(PAIR, 1.0).fill(if t.muted { DIM } else { YELLOW }),
-            );
-            let meter = stack([level, zero, at(position, handle)])
-                .w(PAIR)
-                .h(Len::Pct(100.0));
-            let meter = row([meter])
-                .justify(Justify::Center)
+    let mut strips = Vec::new();
+    for t in talkers.iter_mut().skip(v.mic_scroll).take(visible) {
+        let id = format!("mic-{}", t.id);
+        let label = if t.name.is_empty() {
+            format!("Listener {}", t.slot)
+        } else {
+            t.name.clone()
+        };
+        let extent = ui.rect(id.as_str()).map_or(40.0, |r| r.h).max(1.0);
+        let mut gain = t.gain_db;
+        // A press jumps to the pointer; a drag moves from there.
+        if ui.edit(id.as_str()) == Some(Edit::Begin)
+            && let Some(p) = ui.local_pos(id.as_str())
+        {
+            gain = GAIN.0 + (1.0 - p.y / extent).clamp(0.0, 1.0) * (GAIN.1 - GAIN.0);
+        }
+        gain = (gain - ui.drag_delta_px(id.as_str()).y / extent * (GAIN.1 - GAIN.0))
+            .clamp(GAIN.0, GAIN.1);
+        if ui.double_clicked(id.as_str()) {
+            gain = 0.0;
+        }
+        t.gain_db = gain;
+
+        let mute_id = format!("mute-{}", t.id);
+        if ui.clicked(mute_id.as_str()) {
+            t.muted = !t.muted;
+        }
+        let meter = v
+            .mic_rails
+            .entry(t.id.clone())
+            .or_insert([Rail::new(now); 2]);
+        for (rail, peak) in meter.iter_mut().zip(std::mem::take(&mut t.peak)) {
+            rail.feed(peak, now, dt);
+        }
+        let handle = row([block(0.0, 3.0).grow(1.0).radius(1.5).fill(if t.muted {
+            DIM
+        } else if gain > 0.0 {
+            RED
+        } else {
+            TEXT
+        })])
+        .pad(1.0)
+        .align(Align::Stretch)
+        .radius(2.5)
+        .fill(BG);
+        let position = 1.0 - (gain - GAIN.0) / (GAIN.1 - GAIN.0);
+        let level = if t.stereo {
+            row([rail(meter[0], t.muted), rail(meter[1], t.muted)])
+                .gap(1.0)
+                .align(Align::Stretch)
                 .w(PAIR)
                 .h(Len::Pct(100.0))
-                .a11y(A11y::Slider {
-                    value: gain,
-                    min: GAIN.0,
-                    max: GAIN.1,
-                })
-                .named(format!("{} source gain, dB", label))
-                .focusable()
-                .id(id);
+        } else {
+            rail(meter[0], t.muted).w(PAIR)
+        };
+        let zero = at(
+            1.0 / 3.0,
+            block(PAIR, 1.0).fill(if t.muted { DIM } else { YELLOW }),
+        );
+        let meter = stack([level, zero, at(position, handle)])
+            .w(PAIR)
+            .h(Len::Pct(100.0));
+        let meter = named(meter, format!("{label} source gain, dB"), "slider").id(id);
 
-            let glyph = match (t.plugin, t.muted) {
-                (false, false) => MIC,
-                (false, true) => MIC_OFF,
-                (true, false) => SPEAKER,
-                (true, true) => SPEAKER_OFF,
-            };
-            let mute = centered_icon(ui, fonts, glyph, if t.muted { RED } else { LIME })
-                .fill(if t.muted { HOT } else { WELL })
-                .a11y(A11y::Button)
-                .named(format!(
-                    "{} {}",
-                    if t.muted { "Unmute" } else { "Mute" },
-                    label
-                ))
-                .focusable()
-                .id(mute_id);
-            let name = vertical_name(ui, fonts, &label, if t.muted { DIM } else { TEXT });
-            let label_rail = col([mute, name]).gap(4.0).w(NAME_RAIL).h(Len::Pct(100.0));
-            let strip = row![label_rail, meter].gap(2.0).pad(4.0);
-            strip
+        let icon = match (t.plugin, t.muted) {
+            (false, false) => MIC,
+            (false, true) => MIC_OFF,
+            (true, false) => SPEAKER,
+            (true, true) => SPEAKER_OFF,
+        };
+        let mute = glyph(&v.fonts, icon, if t.muted { RED } else { LIME }, NAME_RAIL)
+            .fill(if t.muted { HOT } else { WELL });
+        let verb = if t.muted { "Unmute" } else { "Mute" };
+        let mute = named(mute, format!("{verb} {label}"), "button").id(mute_id);
+        let name = vertical_name(&v.fonts, &label, if t.muted { DIM } else { TEXT });
+        let label_rail = col([mute, name])
+            .gap(4.0)
+            .align(Align::Stretch)
+            .w(NAME_RAIL);
+        strips.push(
+            row([label_rail, meter])
+                .gap(2.0)
+                .pad(4.0)
+                .align(Align::Stretch)
                 .fill(FIELD)
-                .stroke(DIM.with_alpha(0.38))
-                .stroke_width(1.0)
-        })
-        .collect();
+                .stroke(DIM.with_alpha(0.38), 1.0),
+        );
+    }
     let body = if strips.is_empty() {
         text("Audio sources appear when peers connect.")
             .text_size(10.5)
             .fill(DIM)
             .grow(1.0)
     } else {
-        row(strips)
-            .gap(4.0)
-            .align(Align::Stretch)
-            .justify(Justify::Start)
-            .grow(1.0)
+        row(strips).gap(4.0).align(Align::Stretch).grow(1.0)
     };
-    body.id("microphones")
+    body.basis(0.0).id("microphones")
 }
 
-fn ink_box(path: &Path) -> Option<morf::geometry::Rect> {
-    Some(morf::geometry::bez_path(path, 0.1).ok()?.bounding_box())
-}
-
-fn centered_icon(ui: &Ui, fonts: &Fonts, glyph: char, ink: Color) -> El {
-    let (runs, font, glyph) = (ui.text_runs(), fonts.icons.clone(), glyph.to_string());
-    canvas(move |size| {
-        let Some(run) = runs.get(&font, &glyph, 12.0, &[]) else {
-            return vec![];
-        };
-        let Some(b) = ink_box(&run.path) else {
-            return vec![];
-        };
-        vec![Draw::fill(run.path.clone(), ink).at(Point::new(
-            (size.width - b.width()) / 2.0 - b.x0,
-            (size.height - b.height()) / 2.0 - b.y0,
-        ))]
-    })
-    .size(NAME_RAIL, NAME_RAIL)
-}
-
-fn vertical_name(ui: &Ui, fonts: &Fonts, label: &str, ink: Color) -> El {
-    let (runs, font, label) = (ui.text_runs(), fonts.departure.clone(), label.to_owned());
-    canvas(move |size| {
+/// A source's name read bottom to top, shrunk then cut to fit its rail.
+fn vertical_name(fonts: &Fonts, label: &str, ink: Color) -> El {
+    let (font, label) = (fonts.departure.clone(), label.to_owned());
+    canvas_sized(move |r: Rect| {
         let mut shown = label.clone();
-        let mut point_size = 9.0;
+        let mut size = 9.0;
         loop {
             let text = if shown.len() == label.len() {
                 shown.clone()
             } else {
                 format!("{shown}…")
             };
-            let Some(run) = runs.get(&font, &text, point_size, &[]) else {
-                return vec![];
-            };
-            let Some(b) = ink_box(&run.path) else {
-                return vec![];
-            };
-            if b.width() <= size.height - 8.0 && b.height() <= size.width - 4.0 {
-                let x = (size.width - b.height()) / 2.0 - b.y0;
-                let y = size.height - 4.0 + b.x0;
-                let path = run.path.rigid_transform(
-                    morf::geometry::Vec2::new(x, y),
-                    -std::f64::consts::FRAC_PI_2,
-                );
-                return path.map_or_else(|_| vec![], |p| vec![Draw::fill(p, ink)]);
+            if let Some((path, b)) = outline(&font, &text, size)
+                && b.w <= r.h - 8.0
+                && b.h <= r.w - 4.0
+            {
+                // Turned a quarter anticlockwise: (x, y) -> (y, -x).
+                let (tx, ty) = (r.x + (r.w - b.h) / 2.0 - b.y, r.y + r.h - 4.0 + b.x);
+                return vec![Draw::fill(
+                    path.map_points(|p| Point::new(p.y + tx, -p.x + ty)),
+                    solid(ink),
+                )];
             }
-            if point_size > 7.0 {
-                point_size -= 1.0;
+            if size > 7.0 {
+                size -= 1.0;
             } else if shown.pop().is_none() {
                 return vec![];
             }
@@ -952,199 +985,210 @@ fn vertical_name(ui: &Ui, fonts: &Fonts, label: &str, ink: Color) -> El {
 
 /// IN and OUT pairs with a fader riding each, the scale between them,
 /// peak readouts on top and mute controls below.
-fn meters(
-    ui: &mut Ui,
-    bridge: &mut Bridge<RelayParams>,
-    shared: &Shared,
-    fonts: &Fonts,
-    view: &mut View,
-) -> El {
+fn meters(ui: &mut Ui, v: &mut Relay) -> El {
     let now = Instant::now();
-    let dt = now.duration_since(view.last).as_secs_f32().min(0.1);
-    view.last = now;
-    shared.peaks.take_into(&mut view.peaks);
-    let takes = std::mem::take(&mut view.peaks);
-    for (rail, peak) in view.rails.iter_mut().zip(takes) {
+    let dt = now.duration_since(v.last).as_secs_f32().min(0.1);
+    v.last = now;
+    v.shared.peaks.take_into(&mut v.peaks);
+    let tap = std::mem::take(&mut v.peaks);
+    let takes = [Peak::InL, Peak::InR, Peak::OutL, Peak::OutR].map(|p| {
+        let idx = p as usize;
+        let raw = v.bridge.read_meter(idx);
+        let bits = raw.to_bits();
+        let from_bridge = if bits != v.last_bridge_meters[idx] {
+            v.last_bridge_meters[idx] = bits;
+            raw
+        } else {
+            0.0
+        };
+        tap[idx].max(from_bridge)
+    });
+    for (rail, peak) in v.rails.iter_mut().zip(takes) {
         rail.feed(peak, now, dt);
     }
-    view.max[0] = view.max[0].max(takes[0]).max(takes[1]);
-    view.max[1] = view.max[1].max(takes[2]).max(takes[3]);
+    v.max[0] = v.max[0].max(takes[0]).max(takes[1]);
+    v.max[1] = v.max[1].max(takes[2]).max(takes[3]);
 
     // Readouts: max IN and OUT. A click clears them.
-    if ui.get("peaks").clicked_with(Button::Primary) {
-        view.max = [0.0; 2];
+    if ui.clicked("peaks") {
+        v.max = [0.0; 2];
     }
-    let muted = [
-        bridge.value(P::MuteInput) >= 0.5,
-        bridge.value(P::MuteOutput) >= 0.5,
-    ];
-    let [max_in, max_out] = [
-        ("IN", view.max[0], muted[0]),
-        ("OUT", view.max[1], muted[1]),
-    ]
-    .map(|(label, v, off)| {
-        let ink = if off {
-            DIM
-        } else if v >= 1.0 {
-            RED
-        } else {
-            TEXT
-        };
-        let value = if v < 1e-5 {
-            minus_infinity(fonts, ink)
-        } else {
-            mono(fonts, format!("{:.1}", db(v)), 9.0, ink)
-        };
-        col([text(label).text_size(8.0).fill(DIM), value])
-            .align(Align::Center)
-            .w(PAIR)
-    });
-    let readouts = row![max_in, spacer().w(SCALE), max_out]
-        .a11y(A11y::Button)
-        .named("Reset peaks")
-        .id("peaks");
+    let muted = [v.value(P::MuteInput) >= 0.5, v.value(P::MuteOutput) >= 0.5];
+    let [max_in, max_out] =
+        [("IN", v.max[0], muted[0]), ("OUT", v.max[1], muted[1])].map(|(label, peak, off)| {
+            let ink = if off {
+                DIM
+            } else if peak >= 1.0 {
+                RED
+            } else {
+                TEXT
+            };
+            let value = if peak < 1e-5 {
+                minus_infinity(&v.fonts, ink)
+            } else {
+                mono(&v.fonts, format!("{:.1}", db(peak)), 9.0, ink)
+            };
+            col([text(label).text_size(8.0).fill(DIM), value])
+                .align(Align::Center)
+                .w(PAIR)
+        });
+    let readouts = named(
+        row([max_in, spacer().w(SCALE).grow(0.0), max_out]),
+        "Reset peaks",
+        "button",
+    )
+    .id("peaks");
 
-    let [il, ir, ol, or] = view.rails;
-    let pair = |a: Rail, b: Rail, off| row![rail(a, off), rail(b, off)].gap(1.0).w(PAIR);
-    let input = fader(
-        ui,
-        bridge,
-        P::Input,
-        "Input",
-        pair(il, ir, muted[0]),
-        muted[0],
-    );
-    let output = fader(
-        ui,
-        bridge,
-        P::Output,
-        "Output",
-        pair(ol, or, muted[1]),
-        muted[1],
-    );
+    let [il, ir, ol, or] = v.rails;
+    let pair = |a: Rail, b: Rail, off| {
+        row([rail(a, off), rail(b, off)])
+            .gap(1.0)
+            .align(Align::Stretch)
+            .w(PAIR)
+            .h(Len::Pct(100.0))
+    };
+    let input = fader(ui, v, P::Input, "Input", pair(il, ir, muted[0]), muted[0]);
+    let output = fader(ui, v, P::Output, "Output", pair(ol, or, muted[1]), muted[1]);
 
     let scale = col(
         [(0, 6.0), (-6, 6.0), (-12, 12.0), (-24, 24.0), (-48, 12.0)].map(|(d, span)| {
             col([text(d.to_string()).text_size(7.5).fill(DIM)])
                 .align(Align::Center)
+                .basis(0.0)
                 .grow(span)
         }),
     )
+    .align(Align::Stretch)
     .w(SCALE);
 
-    let input_mute = mute(ui, bridge, P::MuteInput, "input");
-    let output_mute = mute(ui, bridge, P::MuteOutput, "output");
-    let thru = bridge.bind(ui, P::Passthrough, |ui, id, v| {
-        if ui.get(&id).clicked_with(Button::Primary) {
-            *v = 1.0 - *v;
-        }
-        row([text("THRU")
-            .text_size(7.0)
-            .fill(if *v >= 0.5 { LIME } else { DIM })])
-        .justify(Justify::Center)
-        .center()
-        .size(SCALE, 16.0)
-        .fill(FIELD)
-        .stroke(DIM.with_alpha(0.38))
-        .stroke_width(1.0)
-        .a11y(A11y::Toggle { on: *v >= 0.5 })
-        .named("Pass local input to output")
-        .focusable()
-        .id(id)
-    });
+    let input_mute = toggle(ui, v, P::MuteInput, "MUTE", "Mute input", PAIR, RED);
+    let thru = toggle(
+        ui,
+        v,
+        P::Passthrough,
+        "THRU",
+        "Pass local input to output",
+        SCALE,
+        LIME,
+    );
+    let output_mute = toggle(ui, v, P::MuteOutput, "MUTE", "Mute output", PAIR, RED);
     col([
         readouts,
-        row![input, scale, output].grow(1.0),
-        row![input_mute, thru, output_mute],
+        row([input, scale, output])
+            .align(Align::Stretch)
+            .basis(0.0)
+            .grow(1.0),
+        row([input_mute, thru, output_mute]),
     ])
     .gap(4.0)
+    .align(Align::Stretch)
     .w(PAIR * 2.0 + SCALE)
     .h(Len::Pct(100.0))
     .id("meters")
 }
 
-fn mute(ui: &mut Ui, bridge: &mut Bridge<RelayParams>, param: P, name: &'static str) -> El {
-    bridge.bind(ui, param, |ui, id, v| {
-        if ui.get(&id).clicked_with(Button::Primary) {
-            *v = 1.0 - *v;
-        }
-        let muted = *v >= 0.5;
-        row([text("MUTE")
-            .text_size(7.0)
-            .fill(if muted { BG } else { DIM })])
-        .justify(Justify::Center)
+/// A bool param's switch. Mutes light red as a fill; THRU lights its label.
+fn toggle(ui: &mut Ui, v: &mut Relay, p: P, label: &str, name: &str, w: f32, lit: Color) -> El {
+    let id = format!("{p:?}");
+    let mut on = v.value(p) >= 0.5;
+    if ui.clicked(id.as_str()) {
+        on = !on;
+        v.set(p, f64::from(u8::from(on)));
+    }
+    let filled = on && lit == RED;
+    let ink = match (on, filled) {
+        (_, true) => BG,
+        (true, false) => lit,
+        (false, _) => DIM,
+    };
+    let el = row([text(label).text_size(7.0).fill(ink)])
         .center()
-        .size(PAIR, 16.0)
-        .fill(if muted { RED } else { FIELD })
-        .stroke(if muted { RED } else { DIM.with_alpha(0.38) })
-        .stroke_width(1.0)
-        .a11y(A11y::Toggle { on: muted })
-        .named(format!("Mute {name}"))
-        .focusable()
-        .id(id)
-    })
+        .size(w, 16.0)
+        .fill(if filled { RED } else { FIELD })
+        .stroke(if filled { RED } else { DIM.with_alpha(0.38) }, 1.0);
+    named(el, name, "switch").id(id)
 }
 
 /// A gain fader over a meter pair: drag anywhere on it, double-click for
-/// 0 dB.
-fn fader(
-    ui: &mut Ui,
-    bridge: &mut Bridge<RelayParams>,
-    param: P,
-    label: &'static str,
-    meter: El,
-    muted: bool,
-) -> El {
-    bridge.bind(ui, param, |ui, id, v| {
-        let h = ui
-            .scene()
-            .and_then(|s| s.surface(&id))
-            .map_or(100.0, |s| s.frame.size.height);
-        ui.drag(&id, v, 0.0..=1.0, h, true);
-        if ui.double_click(&id) {
-            *v = -GAIN.0 / (GAIN.1 - GAIN.0);
+/// 0 dB. One host gesture spans the press to the release via `TypedBridge`.
+fn fader(ui: &mut Ui, v: &mut Relay, p: P, label: &str, meter: El, muted: bool) -> El {
+    let id = format!("{p:?}");
+    let key = id.as_str();
+    let extent = ui.rect(key).map_or(100.0, |r| r.h).max(1.0);
+    let host = v.value(p);
+    let edit = ui.edit(key);
+    // While held, the fader follows the hand, not the host's echo.
+    let held = ui.local::<Option<f64>>(key);
+    if edit == Some(Edit::Begin) {
+        *held = Some(host);
+    }
+    let mut value = held.unwrap_or(host);
+    let before = value;
+    value = (value - f64::from(ui.drag_delta_px(key).y / extent)).clamp(0.0, 1.0);
+    let reset = ui.double_clicked(key);
+    if reset {
+        value = db_to_unit(0.0);
+    }
+    if edit == Some(Edit::Begin) {
+        v.bridge.begin_edit(p);
+    }
+    if value != before {
+        if reset && edit != Some(Edit::Begin) && !ui.active(key) {
+            v.bridge.begin_edit(p);
+            v.bridge.set_param(p, value as f32);
+            v.bridge.end_edit(p);
+        } else {
+            v.bridge.set_param(p, value as f32);
         }
-        let handle =
-            row([block(0.0, 3.0)
-                .grow(1.0)
-                .radius(1.5)
-                .fill(if muted { DIM } else { TEXT })])
-            .pad(1.0)
-            .radius(2.5)
-            .fill(BG);
-        stack([meter, at(1.0 - *v as f32, handle)])
-            .a11y(A11y::Slider {
-                value: *v,
-                min: 0.0,
-                max: 1.0,
-            })
-            .named(label)
-            .focusable()
-            .id(id)
-    })
+    }
+    if edit == Some(Edit::End) {
+        v.bridge.end_edit(p);
+    }
+    v.flush_edits();
+    *ui.local::<Option<f64>>(key) = (ui.active(key) && edit != Some(Edit::End)).then_some(value);
+    let handle = row([block(0.0, 3.0)
+        .grow(1.0)
+        .radius(1.5)
+        .fill(if muted { DIM } else { TEXT })])
+    .pad(1.0)
+    .align(Align::Stretch)
+    .radius(2.5)
+    .fill(BG)
+    .id(format!("{id}-handle"))
+    .pass_through();
+    named(
+        stack([meter, at(1.0 - value as f32, handle)]).w(PAIR),
+        label,
+        "slider",
+    )
+    .id(id)
 }
 
 /// "−∞" for a readout that has seen nothing. The fonts have no ∞, so it
 /// is drawn: a lemniscate the height of a digit.
 fn minus_infinity(fonts: &Fonts, ink: Color) -> El {
-    let loop_ = canvas(move |_| {
-        let curve = (0..24).map(|i| {
-            let t = f64::from(i) * std::f64::consts::TAU / 24.0;
+    let curve: Vec<Point> = (0..=24)
+        .map(|i| {
+            let t = i as f32 * std::f32::consts::TAU / 24.0;
             let d = 1.0 + t.sin().powi(2);
             Point::new(5.0 + 4.2 * t.cos() / d, 5.5 + 4.2 * t.sin() * t.cos() / d)
-        });
-        vec![Draw::stroke(Path::polyline(curve, true), ink, 1.1)]
-    })
+        })
+        .collect();
+    let loop_ = canvas(vec![Draw::stroke(
+        Path::polyline(&curve),
+        solid(ink),
+        stroke(1.1),
+    )])
     .size(10.0, 11.0);
-    row![mono(fonts, "\u{2212}".into(), 9.0, ink), loop_].center()
+    row([mono(fonts, "\u{2212}", 9.0, ink), loop_]).align(Align::Center)
 }
 
 /// The RELAY mark, a dot sending two chevrons. While live the chevrons
 /// ripple out of the dot on a damped spring, one after the other.
-fn mark(t: f64, live: bool, pixel: bool) -> Vec<Draw> {
+fn mark(t: f32, live: bool, pixel: bool) -> Vec<Draw> {
     let ink = if live { LIME } else { TEXT };
-    let snap = |v: f64| if pixel { v.round() } else { v };
-    let kick = |delay: f64| {
+    let snap = |v: f32| if pixel { v.round() } else { v };
+    let kick = |delay: f32| {
         let s = (t % 1.8 - delay).max(0.0);
         if live {
             (-5.0 * s).exp() * (11.0 * s).sin()
@@ -1153,121 +1197,126 @@ fn mark(t: f64, live: bool, pixel: bool) -> Vec<Draw> {
         }
     };
     let dot = 1.7 * (1.0 + 0.3 * kick(0.0));
-    let circle = (0..16).map(|i| {
-        let a = f64::from(i) * std::f64::consts::TAU / 16.0;
-        Point::new(snap(4.3 + dot * a.cos()), snap(9.0 + dot * a.sin()))
-    });
-    let mut shapes = vec![Draw::fill(Path::polyline(circle, true), ink)];
-    for (i, x) in [7.6, 11.9].into_iter().enumerate() {
-        let k = kick(0.08 + 0.1 * i as f64);
+    let circle: Vec<Point> = (0..16)
+        .map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 16.0;
+            Point::new(snap(4.3 + dot * a.cos()), snap(9.0 + dot * a.sin()))
+        })
+        .collect();
+    let mut dot_path = Path::polyline(&circle);
+    dot_path.close();
+    let mut shapes = vec![Draw::fill(dot_path, solid(ink))];
+    for (i, x) in [7.6_f32, 11.9].into_iter().enumerate() {
+        let k = kick(0.08 + 0.1 * i as f32);
         let x = x + 1.6 * k;
         let chevron =
             [(x, 4.6), (x + 2.5, 9.0), (x, 13.4)].map(|(x, y)| Point::new(snap(x), snap(y)));
-        let fade = ink.with_alpha(1.0 - 0.35 * k.abs() as f32);
-        shapes.push(Draw::stroke(Path::polyline(chevron, false), fade, 2.3));
+        let fade = ink.with_alpha(1.0 - 0.35 * k.abs());
+        shapes.push(Draw::stroke(
+            Path::polyline(&chevron),
+            solid(fade),
+            stroke(2.3),
+        ));
     }
     shapes
 }
 
 /// Changelog and the editor's saved appearance preference.
-fn about(ui: &Ui, standard_ui: &RwLock<bool>, fonts: &Fonts) -> El {
+fn about(ui: &mut Ui, standard_ui: &RwLock<bool>, fonts: &Fonts, scroll: &mut usize) -> El {
     const CHANGELOG: &str = include_str!("../../CHANGELOG.md");
     const FULL: &str = "https://github.com/Matari-Audio/relay/blob/main/CHANGELOG.md";
-    let notes: Vec<El> = CHANGELOG
+    let lines: Vec<&str> = CHANGELOG
         .split("\n## ")
         .nth(1)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.strip_prefix("- "))
+        .collect();
+    // ponytail: the notes scroll a whole note per wheel step, not by pixels.
+    let wheel = ui.wheel_over("notes").y;
+    if wheel < 0.0 {
+        *scroll = (*scroll + 1).min(lines.len().saturating_sub(1));
+    } else if wheel > 0.0 {
+        *scroll = scroll.saturating_sub(1);
+    }
+    let notes: Vec<El> = lines
+        .iter()
         .enumerate()
+        .skip(*scroll)
         .map(|(i, l)| {
             text(format!("·  {l}"))
                 .text_size(10.0)
                 .fill(DIM)
-                .w(Len::Pct(100.0))
                 .id(format!("note-{i}"))
         })
         .collect();
-    let r = ui.get("changelog");
-    if r.clicked_with(Button::Primary) {
+    if ui.clicked("changelog") {
         open(FULL);
     }
     let standard = *standard_ui.read().unwrap();
-    let choice = |name: &'static str, selected: bool| {
-        let r = ui.get(name);
-        if r.clicked_with(Button::Primary) {
-            *standard_ui.write().unwrap() = name == "standard-ui";
+    let choice = |id: &'static str, label: &str, name: &str, w: f32, selected: bool| {
+        if ui.clicked(id) {
+            *standard_ui.write().unwrap() = id == "standard-ui";
         }
-        row([text(if name == "pixel-ui" {
-            "Pixel"
-        } else {
-            "Standard"
-        })
-        .font(if fonts.pixel.get() {
-            fonts.pixel_head.clone()
-        } else {
-            fonts.semibold.clone()
-        })
-        .text_size(if fonts.pixel.get() { 9.0 } else { 10.0 })
-        .fill(if selected { ON_LIME } else { TEXT })])
-        .justify(Justify::Center)
-        .center()
-        .size(if name == "pixel-ui" { 52.0 } else { 70.0 }, 19.0)
-        .radius(corner(fonts))
-        .fill(if selected {
+        let bg = if selected {
             LIME
-        } else if r.hovered {
+        } else if ui.hovered(id) {
             HOT
         } else {
             BG
-        })
-        .a11y(A11y::Button)
-        .named(if name == "pixel-ui" {
-            "Pixel appearance"
-        } else {
-            "Standard appearance"
-        })
-        .focusable()
-        .id(name)
+        };
+        let label = text(label)
+            .font(fonts.head().clone())
+            .text_size(if fonts.pixel { 9.0 } else { 10.0 })
+            .fill(if selected { ON_LIME } else { TEXT });
+        named(row([label]).center(), name, "button")
+            .size(w, 19.0)
+            .radius(fonts.corner())
+            .fill(bg)
+            .id(id)
     };
+    let pixel_choice = choice("pixel-ui", "Pixel", "Pixel appearance", 52.0, !standard);
+    let standard_choice = choice(
+        "standard-ui",
+        "Standard",
+        "Standard appearance",
+        70.0,
+        standard,
+    );
+    let link_ink = if ui.hovered("changelog") { LIME } else { TEXT };
     col([
-        row![
-            text(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                .text_size(11.0)
-                .fill(TEXT)
-        ]
-        .w(Len::Pct(100.0)),
-        row![
+        text(format!("Version {}", env!("CARGO_PKG_VERSION")))
+            .text_size(11.0)
+            .fill(TEXT),
+        row([
             text("Appearance").text_size(10.0).fill(DIM),
-            spacer().grow(1.0),
-            choice("pixel-ui", !standard),
-            choice("standard-ui", standard),
-        ]
+            spacer(),
+            pixel_choice,
+            standard_choice,
+        ])
         .gap(3.0)
-        .center()
-        .w(Len::Pct(100.0)),
+        .align(Align::Center),
         // Scrolls when the notes outgrow the window; the link stays below.
         col(notes)
             .gap(2.0)
             .align(Align::Start)
-            .w(Len::Pct(100.0))
-            .scroll()
+            .basis(0.0)
             .grow(1.0)
+            .clip()
             .id("notes"),
-        text("Full changelog")
-            .text_size(10.0)
-            .fill(if r.hovered { LIME } else { TEXT })
-            .a11y(A11y::Button)
-            .named("Open the full changelog")
-            .focusable()
-            .id("changelog"),
+        named(
+            text("Full changelog").text_size(10.0).fill(link_ink),
+            "Open the full changelog",
+            "link",
+        )
+        .id("changelog"),
     ])
     .gap(6.0)
-    .align(Align::Start)
+    .align(Align::Stretch)
     .pad(8.0)
-    .radius(corner(fonts))
+    .radius(fonts.corner())
     .fill(FIELD)
-    .w(Len::Pct(100.0))
+    .basis(0.0)
     .grow(1.0)
 }
 
@@ -1282,17 +1331,6 @@ fn open(url: &str) {
     let _ = std::process::Command::new(cmd).args(args).arg(url).spawn();
 }
 
-/// `el` placed `t` of the way down a full-height column.
-fn at(t: f32, el: El) -> El {
-    col([
-        spacer().grow(f64::from(t)),
-        el,
-        spacer().grow(f64::from(1.0 - t)),
-    ])
-    .w(Len::Pct(100.0))
-    .h(Len::Pct(100.0))
-}
-
 /// One rail: a single red-yellow-green ramp, dark above the level, with a
 /// thin peak-hold line.
 fn rail(r: Rail, muted: bool) -> El {
@@ -1301,35 +1339,331 @@ fn rail(r: Rail, muted: bool) -> El {
     let edge = ramp.windows(2).find(|w| cover <= w[1].0).map_or(LIME, |w| {
         w[0].1.mix(w[1].1, (cover - w[0].0) / (w[1].0 - w[0].0))
     });
-    let stops = [(0.0, WELL), (cover, WELL), (cover, edge)]
+    let stops: Vec<ColorStop> = [(0.0, WELL), (cover, WELL), (cover, edge)]
         .into_iter()
-        .chain(ramp.into_iter().filter(|s| s.0 > cover));
-    let bar = block(0.0, 0.0)
-        .w(Len::Pct(100.0))
-        .h(Len::Pct(100.0))
-        .radius(2.0)
-        .fill(Gradient::linear(180.0, stops));
-    let hold = block(0.0, 1.5)
-        .w(Len::Pct(100.0))
-        .fill(if muted { DIM } else { TEXT });
+        .chain(ramp.into_iter().filter(|s| s.0 > cover))
+        .map(|(offset, c)| ColorStop {
+            offset,
+            rgba: c.to_linear_rgba().to_array(),
+        })
+        .collect();
+    let bar = canvas_sized(move |b: Rect| {
+        let mut path = Path::new();
+        path.rounded_rect(
+            morf::geometry::Rect {
+                x: b.x,
+                y: b.y,
+                w: b.w,
+                h: b.h,
+            },
+            2.0,
+        );
+        let gradient = Gradient::Linear {
+            start: Point::new(b.x, b.y),
+            end: Point::new(b.x, b.y + b.h),
+            stops: stops.clone(),
+        };
+        vec![Draw::fill(path, Paint::Gradient(gradient))]
+    })
+    .w(Len::Pct(100.0))
+    .h(Len::Pct(100.0));
     let mut layers = vec![bar];
     if r.hold > FLOOR {
-        layers.push(at(depth(r.hold), hold));
+        layers.push(at(
+            depth(r.hold),
+            block(Len::Pct(100.0), 1.5).fill(if muted { DIM } else { TEXT }),
+        ));
     }
-    stack(layers).grow(1.0)
+    stack(layers).basis(0.0).grow(1.0)
+}
+
+// ── moose editor: one thread per open window ────────────────────────────────
+
+pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
+    Box::new(RelayEditor {
+        params,
+        size: SIZE,
+        scale: 1.0,
+        running: None,
+    })
+}
+
+struct RelayEditor {
+    params: Arc<RelayParams>,
+    /// Last size the host set; the embedded native window follows its parent itself.
+    size: (u32, u32),
+    scale: f64,
+    running: Option<Running>,
+}
+
+struct Running {
+    stop: Arc<AtomicBool>,
+    wake: WakeHandle,
+    thread: JoinHandle<()>,
+}
+
+impl RelayEditor {
+    fn shared(&self) -> &Shared {
+        &self.params.link.0
+    }
+}
+
+impl Editor for RelayEditor {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn can_resize(&self) -> bool {
+        true
+    }
+
+    fn min_size(&self) -> (u32, u32) {
+        MIN_SIZE
+    }
+
+    fn set_size(&mut self, width: u32, height: u32) -> bool {
+        self.size = (width.max(MIN_SIZE.0), height.max(MIN_SIZE.1));
+        true
+    }
+
+    fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
+        self.close();
+        let parent = match parent {
+            // XIDs are 29-bit.
+            RawWindowHandle::X11(xid) => ParentWindow::X11(xid as u32),
+            RawWindowHandle::Win32(hwnd) => ParentWindow::from_win32_hwnd(hwnd),
+            RawWindowHandle::AppKit(view) => ParentWindow::from_ns_view(view),
+            RawWindowHandle::WaylandSurface { display, surface } => {
+                ParentWindow::from_wl_display_and_surface(display, surface)
+            }
+            _ => return eprintln!("RELAY: unsupported parent window handle for morf-next"),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (params, (w, h), scale, flag) = (
+            Arc::clone(&self.params),
+            self.size,
+            self.scale,
+            Arc::clone(&stop),
+        );
+        // The window owns its wake fd, so the thread hands it back once the window exists.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("relay-editor".into())
+            .spawn(move || {
+                let view = Relay::new(params, Some(context));
+                let bridge = view.bridge().clone();
+                let result =
+                    MorfEditor::open(parent, w, h, scale, "RELAY", view).and_then(|mut editor| {
+                        editor.attach_typed_bridge(&bridge);
+                        let _ = tx.send(editor.wake_handle());
+                        editor.run(&flag)
+                    });
+                if let Err(error) = result {
+                    eprintln!("RELAY editor: {error}");
+                }
+            });
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(error) => return eprintln!("RELAY editor: {error}"),
+        };
+        // A failed open drops `tx`; the thread has already printed why.
+        let Ok(wake) = rx.recv() else {
+            return drop(thread.join());
+        };
+        let hook = wake.clone();
+        *self
+            .shared()
+            .ui_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || hook.wake()));
+        self.running = Some(Running { stop, wake, thread });
+    }
+
+    fn is_open(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| !r.thread.is_finished())
+    }
+
+    fn close(&mut self) {
+        if let Some(Running { stop, wake, thread }) = self.running.take() {
+            *self
+                .shared()
+                .ui_wake
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.params.link.2.cancel_active_edits();
+            stop.store(true, Ordering::Release);
+            wake.wake();
+            let _ = thread.join();
+        }
+    }
+
+    fn set_scale_factor(&mut self, factor: f64) {
+        self.scale = factor;
+    }
+}
+
+impl Drop for RelayEditor {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relay_core::Peak;
+    use moose_morf::editor::GpuActiveBackend;
+    use moose_params::Params;
+    use morf::host::View as _;
+    use morf::prelude::{Input, Key, Pixmap, PointerInput, SoftwareRenderer};
+
+    fn params() -> Arc<RelayParams> {
+        Arc::new(RelayParams::default())
+    }
+
+    /// One frame of `v` at `size`; returns the RGBA pixels.
+    fn frame(ui: &mut Ui, v: &mut Relay, size: (u32, u32), input: Input) -> Vec<u8> {
+        ui.begin_frame(input, Size::new(size.0 as f32, size.1 as f32), 1.0 / 60.0);
+        let root = v.build(ui);
+        let frame = ui.end_frame(root);
+        let mut pixmap = Pixmap::new(size.0, size.1);
+        SoftwareRenderer::new(size.0, size.1).render_scene(frame.scene, &mut pixmap);
+        pixmap.data().to_vec()
+    }
+
+    fn click(ui: &mut Ui, v: &mut Relay, size: (u32, u32), id: &str) {
+        let r = ui.rect(id).unwrap_or_else(|| panic!("{id} is laid out"));
+        let p = Some(morf::Vec2::new(r.x + r.w / 2.0, r.y + r.h / 2.0));
+        let pointer = |down, pressed, released| PointerInput {
+            pos: p,
+            down: morf::Buttons {
+                primary: down,
+                ..Default::default()
+            },
+            pressed,
+            released,
+            ..PointerInput::default()
+        };
+        frame(ui, v, size, pointer(false, None, None).into());
+        frame(
+            ui,
+            v,
+            size,
+            pointer(true, Some(morf::Button::Primary), None).into(),
+        );
+        frame(
+            ui,
+            v,
+            size,
+            pointer(false, None, Some(morf::Button::Primary)).into(),
+        );
+    }
+
+    fn inside(outer: Rect, inner: Rect) -> bool {
+        const EPS: f32 = 0.5;
+        inner.x >= outer.x - EPS
+            && inner.y >= outer.y - EPS
+            && inner.x + inner.w <= outer.x + outer.w + EPS
+            && inner.y + inner.h <= outer.y + outer.h + EPS
+    }
+
+    /// Axiom: at every size the host may give (the minimum up to the
+    /// default and twice it), every named part lies inside the window and
+    /// the status line and meters do not overlap.
+    #[test]
+    fn layout_fits_from_minimum_to_large() {
+        for size in [MIN_SIZE, SIZE, (SIZE.0 * 2, SIZE.1 * 2)] {
+            let (mut ui, mut v) = (Ui::default(), Relay::new(params(), None));
+            frame(&mut ui, &mut v, size, Input::default());
+            let window = Rect {
+                x: 0.0,
+                y: 0.0,
+                w: size.0 as f32,
+                h: size.1 as f32,
+            };
+            for id in [
+                "about",
+                "room",
+                "pass",
+                "Off",
+                "Connect",
+                "status-row",
+                "meters",
+                "peaks",
+                "Input",
+                "Output",
+            ] {
+                let r = ui
+                    .rect(id)
+                    .unwrap_or_else(|| panic!("{id} laid out at {size:?}"));
+                assert!(r.w > 0.0 && r.h > 0.0, "{id} has area at {size:?}: {r:?}");
+                assert!(
+                    inside(window, r),
+                    "{id} inside the window at {size:?}: {r:?}"
+                );
+            }
+            for p in [P::Input, P::Output] {
+                let (fader, handle) = (
+                    ui.rect(format!("{p:?}").as_str()).unwrap(),
+                    ui.rect(format!("{p:?}-handle").as_str()).unwrap(),
+                );
+                assert!(
+                    (handle.w - fader.w).abs() < 0.5 && handle.h > 0.0,
+                    "{p:?} handle spans its fader at {size:?}"
+                );
+                // 0 dB sits a third of the way down a -24..+12 dB fader.
+                let at = (handle.y - fader.y) / (fader.h - handle.h);
+                assert!(
+                    (at - 1.0 / 3.0).abs() < 0.02,
+                    "{p:?} handle at 0 dB at {size:?}: {at}"
+                );
+            }
+            let (status, meters) = (ui.rect("status-row").unwrap(), ui.rect("meters").unwrap());
+            assert!(
+                status.x + status.w <= meters.x,
+                "status clear of meters at {size:?}"
+            );
+        }
+    }
+
+    /// Axiom: a settled editor wants no frame; a falling meter does, until
+    /// it reaches the floor.
+    #[test]
+    fn settles_to_idle_and_meters_wake_it() {
+        let (mut ui, mut v) = (Ui::default(), Relay::new(params(), None));
+        frame(&mut ui, &mut v, SIZE, Input::default());
+        assert!(!v.wants_frame(), "fresh editor idles");
+        v.changed();
+        assert!(
+            !v.changed(),
+            "a second look at unchanged state reports no change"
+        );
+        v.shared.peaks.push([0.0, 0.0, 0.5, 0.0]);
+        assert!(v.changed(), "a peak is a change");
+        frame(&mut ui, &mut v, SIZE, Input::default());
+        assert!(v.wants_frame(), "the rail falls");
+        v.last -= Duration::from_secs(5);
+        v.rails
+            .iter_mut()
+            .for_each(|r| r.held -= Duration::from_secs(5));
+        for _ in 0..40 {
+            v.last -= Duration::from_millis(100);
+            frame(&mut ui, &mut v, SIZE, Input::default());
+        }
+        assert!(
+            !v.wants_frame(),
+            "the rail reaches the floor and the editor idles"
+        );
+    }
 
     #[test]
     fn settled_editor_wakes_once_for_link_and_style_changes() {
-        let shared = Shared::new();
-        let mut view = View::default();
-        assert!(view.changed(&shared, false));
-        assert!(!view.changed(&shared, false));
+        let p = params();
+        let shared = Arc::clone(&p.link.0);
+        let mut v = Relay::new(Arc::clone(&p), None);
+        assert!(v.changed());
+        assert!(!v.changed());
         for field in [
             &shared.config,
             &shared.peers,
@@ -1338,101 +1672,18 @@ mod tests {
             &shared.bitrate,
         ] {
             field.fetch_add(1, Relaxed);
-            assert!(view.changed(&shared, false));
-            assert!(!view.changed(&shared, false));
+            assert!(v.changed());
+            assert!(!v.changed());
         }
         shared.set_net(Net::Waiting);
-        assert!(view.changed(&shared, false));
-        assert!(!view.changed(&shared, false));
+        assert!(v.changed());
+        assert!(!v.changed());
         *shared.address.lock().unwrap() = "127.0.0.1:17493".into();
-        assert!(view.changed(&shared, false));
-        assert!(!view.changed(&shared, false));
-        assert!(view.changed(&shared, true));
-        assert!(!view.changed(&shared, true));
-    }
-
-    #[test]
-    fn incoming_peak_is_not_consumed_by_polling_and_tail_eventually_sleeps() {
-        let shared = Shared::new();
-        let mut view = View::default();
-        view.changed(&shared, false);
-        shared.peaks.push([1.0, 0.0, 0.0, 0.0]);
-        assert!(view.changed(&shared, false));
-        assert!(view.changed(&shared, false));
-        let peak = std::mem::take(&mut view.peaks)[Peak::InL as usize];
-        assert_eq!(peak, 1.0);
-        let now = view.last;
-        view.rails[0].feed(peak, now, 0.0);
-        view.rails[0].feed(0.0, now + Duration::from_secs(1), 0.1);
-        assert_eq!(view.rails[0].hold, 0.0, "peak hold must survive silence");
-        assert!(view.changed(&shared, false));
-        for step in 11..=60 {
-            view.rails[0].feed(0.0, now + Duration::from_millis(step * 100), 0.1);
-        }
-        assert_eq!((view.rails[0].shown, view.rails[0].hold), (FLOOR, FLOOR));
-        assert!(!view.changed(&shared, false));
-    }
-
-    #[test]
-    fn open_mic_panel_polls_but_closed_panel_only_wakes_for_metadata() {
-        let shared = Shared::new();
-        let mut view = View::default();
-        view.changed(&shared, false);
-        shared.talkers.lock().unwrap().push(relay_core::Talker {
-            id: "mic".into(),
-            slot: 1,
-            name: "Listener".into(),
-            plugin: false,
-            stereo: false,
-            active: false,
-            peak: [0.5, 0.0],
-            gain_db: 0.0,
-            muted: false,
-        });
-        assert!(
-            view.changed(&shared, false),
-            "roster must update with panel closed"
-        );
-        assert!(
-            !view.changed(&shared, false),
-            "hidden peak must not force redraw"
-        );
-        view.mic_open = true;
-        assert!(view.changed(&shared, false));
-        assert!(view.changed(&shared, false));
-        assert_eq!(shared.talkers.lock().unwrap()[0].peak[0], 0.5);
-        shared.talkers.lock().unwrap()[0].peak = [0.0; 2];
-        assert!(
-            view.changed(&shared, false),
-            "silent panel still follows layout"
-        );
-        view.mic_open = false;
-        assert!(
-            !view.changed(&shared, false),
-            "closing panel must stop its polling"
-        );
-        shared.talkers.lock().unwrap()[0].muted = true;
-        assert!(view.changed(&shared, false));
-        assert!(!view.changed(&shared, false));
-    }
-
-    #[test]
-    fn edit_commit_and_local_followup_finish_but_live_mark_keeps_animating() {
-        let shared = Shared::new();
-        let mut view = View::default();
-        view.changed(&shared, false);
-        view.room_edit = Some(view.last);
-        assert!(view.changed(&shared, false));
-        view.room_edit = None;
-        view.password_edit = Some(view.last);
-        assert!(view.changed(&shared, false));
-        view.password_edit = None;
-        view.dirty = true;
-        assert!(view.changed(&shared, false));
-        assert!(!view.changed(&shared, false));
-        view.live = true;
-        assert!(view.changed(&shared, false));
-        assert!(view.changed(&shared, false));
+        assert!(v.changed());
+        assert!(!v.changed());
+        *p.standard_ui.write().unwrap() = true;
+        assert!(v.changed());
+        assert!(!v.changed());
     }
 
     #[test]
@@ -1442,383 +1693,334 @@ mod tests {
         assert_eq!(still.len(), 3);
         assert_ne!(format!("{still:?}"), format!("{moving:?}"));
     }
-}
 
-/// Renders the editor to `$TMPDIR/relay-editor-<mode>.png` on the CPU so it
-/// can be looked at without a DAW.
-#[cfg(test)]
-mod snapshot {
-    use super::*;
-    use moose_params::Params;
-    use relay_core::Peak;
-
-    fn render(mode: f64, net: Net, name: &str, about: bool) -> Vec<[f64; 4]> {
-        let params = Arc::new(RelayParams::new());
-        params.set_normalized(P::Mode.into(), mode);
-        if name.ends_with("muted") {
-            params.set_normalized(P::MuteInput.into(), 1.0);
-            params.set_normalized(P::MuteOutput.into(), 1.0);
-        }
-        *params.standard_ui.write().unwrap() = name.contains("standard");
-        let settings = Arc::clone(&params);
-        let shared = Arc::clone(&params.link.0);
-        shared.set_text(&shared.room, "quiet-dusty-papaya");
-        shared.set_text(&shared.password, "hunter2");
-        shared.set_text(&shared.address, "192.168.1.20");
-        shared.set_net(net);
-        shared.hosting.store(mode == 0.5, Relaxed);
-        shared
-            .peers
-            .store(if name.contains("waiting") { 0 } else { 2 }, Relaxed);
-        shared.rate.store(48_000, Relaxed);
-        shared.latency.store(512, Relaxed);
-        shared.talking.store(1, Relaxed);
-        if name.starts_with("mics") || name.starts_with("compact-mics") {
-            shared.talkers.lock().unwrap().extend([
-                relay_core::Talker {
-                    id: "1".into(),
-                    slot: 1,
-                    name: "Maya Chen".into(),
-                    plugin: false,
-                    stereo: false,
-                    active: true,
-                    peak: [0.16, 0.1],
-                    gain_db: 3.0,
-                    muted: false,
-                },
-                relay_core::Talker {
-                    id: "2".into(),
-                    slot: 2,
-                    name: "Jonah".into(),
-                    plugin: false,
-                    stereo: false,
-                    active: false,
-                    peak: [0.0, 0.0],
-                    gain_db: -6.0,
-                    muted: false,
-                },
-                relay_core::Talker {
-                    id: "3".into(),
-                    slot: 3,
-                    name: "Plugin 2".into(),
-                    plugin: true,
-                    stereo: true,
-                    active: true,
-                    peak: [0.04, 0.08],
-                    gain_db: 0.0,
-                    muted: true,
-                },
-            ]);
-        }
-        shared.bitrate.store(160_000, Relaxed);
-        let mut bridge = Bridge::new(params);
-        let (writer, reader) = (Arc::clone(&settings), Arc::clone(&settings));
-        let host = moose_core::editor::ClosureBridge {
-            begin_edit: Box::new(|_| {}),
-            set_param: Box::new(move |id, value| {
-                writer.set_normalized(id, value);
-            }),
-            end_edit: Box::new(|_| {}),
-            get_param: Box::new(move |id| reader.get_normalized(id).unwrap()),
-            get_param_plain: Box::new(|_| 0.0),
-            format_param: Box::new(|_| String::new()),
-            request_resize: Box::new(|_, _| false),
-            get_meter: Box::new(|_| 0.0),
-            get_state: Box::new(Vec::new),
-            set_state: Box::new(|_| {}),
-            transport: Box::new(|| None),
-        };
-        bridge.attach(moose_core::editor::PluginContext::new(
-            Arc::new(host),
-            Arc::clone(&settings),
-        ));
-        let (mut ui, fonts) = (Ui::new(PIXEL_THEME), load_fonts());
-        let mut peaks = [0.0; 4];
-        for (p, v) in [
-            (Peak::InL, 0.7),
-            (Peak::InR, 0.5),
-            (Peak::OutL, 0.2),
-            (Peak::OutR, 1.02),
-        ] {
-            // Join shows an empty IN: the "−∞" readout.
-            if mode == 1.0 && matches!(p, Peak::InL | Peak::InR) {
-                continue;
-            }
-            peaks[p as usize] = v;
-        }
-        shared.peaks.push(peaks);
-        let mut view = View {
-            about,
-            mic_panel: name.starts_with("mics") || name.starts_with("compact-mics"),
-            ..View::default()
-        };
-        let logical = if name == "share-default" {
-            (616, 218)
-        } else if name.starts_with("compact") {
-            (380, 150)
-        } else if name.contains("large") {
-            (792, 432)
-        } else {
-            SIZE
-        };
-        let (w, h) = (logical.0 * 2, logical.1 * 2);
-        ui.set_scale(Some(2.0));
-        let size = morf::layout::Size::new(f64::from(logical.0), f64::from(logical.1));
-        for _ in 0..3 {
-            let root = build(
-                &mut ui,
-                &mut bridge,
-                &shared,
-                &settings.standard_ui,
-                &fonts,
-                &mut view,
+    /// Axiom: a press on the fader handle starts the fader's edit; the
+    /// handle is decoration and never takes the hit.
+    #[test]
+    fn press_on_handle_drives_the_fader() {
+        let (mut ui, mut v) = (Ui::default(), Relay::new(params(), None));
+        frame(&mut ui, &mut v, SIZE, Input::default());
+        for p in [P::Input, P::Output] {
+            let (id, h) = (
+                format!("{p:?}"),
+                ui.rect(format!("{p:?}-handle").as_str()).unwrap(),
             );
-            ui.frame(root, Some(size), morf::input::Input::default(), 0.0)
-                .unwrap();
-        }
-        if name == "standard" {
-            let room = ui.scene().unwrap().layout.frame("room").unwrap();
-            let pos = Point::new(
-                room.x + room.size.width / 2.0,
-                room.y + room.size.height / 2.0,
-            );
-            for buttons in [
-                morf::input::Buttons::PRIMARY,
-                morf::input::Buttons::default(),
-            ] {
-                let root = build(
-                    &mut ui,
-                    &mut bridge,
-                    &shared,
-                    &settings.standard_ui,
-                    &fonts,
-                    &mut view,
-                );
-                let input = morf::input::PointerInput {
-                    pos: Some(pos),
-                    buttons,
+            let pos = Some(morf::Vec2::new(h.x + h.w / 2.0, h.y + h.h / 2.0));
+            let press = PointerInput {
+                pos,
+                down: morf::Buttons {
+                    primary: true,
                     ..Default::default()
-                };
-                ui.frame(root, Some(size), input, 0.0).unwrap();
-            }
-            assert!(ui.focused("room"));
-        }
-        let scene = ui.scene().unwrap();
-        assert!(scene.layout.frame("meters").unwrap().right() <= f64::from(logical.0));
-        if !about && !view.mic_panel {
-            for id in ["room", "pass"] {
-                let geometry = scene.surface(id).unwrap().text_geometry.as_ref().unwrap();
-                assert!(
-                    geometry.viewport.height >= geometry.line_height,
-                    "{name} {id} viewport {} clips line height {}",
-                    geometry.viewport.height,
-                    geometry.line_height
-                );
-            }
-            let status = scene.layout.frame("status-row").unwrap();
-            if let Some(address) = scene.layout.frame("lan-address") {
-                assert!(
-                    address.right() <= status.right() + 0.001,
-                    "{name} address clipped"
-                );
-            }
+                },
+                pressed: Some(morf::Button::Primary),
+                ..PointerInput::default()
+            };
+            frame(&mut ui, &mut v, SIZE, press.into());
             assert!(
-                status.bottom() <= f64::from(logical.1) - 10.0,
-                "{name} status overflows panel: {status:?}"
+                ui.active(id.as_str()),
+                "{id} is active after a press on its handle"
             );
-        }
-        let frames = if !about && !view.mic_panel {
-            [
-                "about",
-                "Off",
-                "Connect",
-                "room",
-                "pass",
-                "meters",
-                "status-row",
-                "status-dot",
-                "status-text",
-            ]
-            .iter()
-            .map(|id| {
-                let f = scene.layout.frame(id).unwrap();
-                [
-                    f.x,
-                    f.y,
-                    if *id == "status-text" {
-                        0.0
-                    } else {
-                        f.size.width
-                    },
-                    f.size.height,
-                ]
-            })
-            .collect()
-        } else {
-            Vec::new()
-        };
-        if about {
-            assert!(
-                ui.scene()
-                    .unwrap()
-                    .layout
-                    .frame("note-0")
-                    .unwrap()
-                    .size
-                    .height
-                    > 15.0
-            );
-        }
-        if name.starts_with("mics") || name.starts_with("compact-mics") {
-            assert!(ui.scene().unwrap().layout.frame("mic-1").is_some());
-            assert!(ui.scene().unwrap().layout.frame("mute-1").is_some());
-            if name.starts_with("compact-mics") {
-                assert!(
-                    ui.scene()
-                        .unwrap()
-                        .layout
-                        .frame("mic-1")
-                        .unwrap()
-                        .size
-                        .height
-                        >= 38.0
-                );
-            }
-        }
-        let rgba = morf_headless::Raster::new(w as u16, h as u16)
-            .draw(ui.scene().unwrap(), 2.0)
-            .unwrap();
-        let path = std::env::temp_dir().join(format!("relay-editor-{name}.png"));
-        morf_headless::write_png(&path, w, h, &rgba).unwrap();
-        if !about && !view.mic_panel && mode != 0.0 {
-            let id = moose::morf::widget_id(P::Quality);
-            for cap in [128_000, 64_000, 510_000, 192_000] {
-                let bounds = ui.scene().unwrap().layout.frame(&id).unwrap();
-                assert!(bounds.right() <= f64::from(logical.0));
-                let pos = morf::geometry::Point::new(
-                    bounds.x + bounds.size.width / 2.0,
-                    bounds.y + bounds.size.height / 2.0,
-                );
-                for buttons in [
-                    morf::input::Buttons::PRIMARY,
-                    morf::input::Buttons::default(),
-                    morf::input::Buttons::default(),
-                ] {
-                    let root = build(
-                        &mut ui,
-                        &mut bridge,
-                        &shared,
-                        &settings.standard_ui,
-                        &fonts,
-                        &mut view,
-                    );
-                    let input = morf::input::PointerInput {
-                        pos: Some(pos),
-                        buttons,
-                        ..Default::default()
-                    };
-                    ui.frame(root, Some(size), input, 0.0).unwrap();
-                }
-                assert_eq!(settings.quality.value().bps(), cap, "{name} quality click");
-            }
-        }
-        frames
-    }
-
-    #[test]
-    fn editor_renders() {
-        let share = render(0.5, Net::Internet, "share", false);
-        let off = render(0.0, Net::Idle, "off", false);
-        assert_eq!(share, off, "controls move when switching modes");
-        render(0.5, Net::Internet, "share-default", false);
-        let standard = render(0.5, Net::Internet, "standard", false);
-        let standard_off = render(0.0, Net::Idle, "standard-off", false);
-        assert_eq!(
-            standard, standard_off,
-            "standard controls move when switching modes"
-        );
-        let compact = render(0.5, Net::Internet, "compact-standard", false);
-        let compact_off = render(0.0, Net::Idle, "compact-standard-off", false);
-        assert_eq!(
-            compact, compact_off,
-            "compact controls move when switching modes"
-        );
-        render(1.0, Net::Lan, "join", false);
-        render(1.0, Net::Internet, "join-internet", false);
-        render(1.0, Net::Internet, "compact-join-standard", false);
-        render(1.0, Net::Waiting, "compact-join-waiting", false);
-        render(0.5, Net::Internet, "about", true);
-        render(0.5, Net::Internet, "mics-large", false);
-        render(0.5, Net::Internet, "compact-mics", false);
-        render(0.5, Net::Internet, "compact-mics-muted", false);
-    }
-
-    #[test]
-    fn status_stays_in_place_across_modes_and_sizes() {
-        for size in ["compact", "default", "large"] {
-            for theme in ["pixel", "standard"] {
-                let prefix = format!("{size}-{theme}");
-                let off = render(0.0, Net::Idle, &format!("{prefix}-off"), false);
-                for (mode, net, state) in [
-                    (0.5, Net::Internet, "host"),
-                    (0.5, Net::Waiting, "host-waiting"),
-                    (0.5, Net::Taken, "host-taken"),
-                    (1.0, Net::Denied, "join-denied"),
-                    (1.0, Net::RateMismatch, "join-rate"),
-                    (1.0, Net::Lan, "join"),
-                    (1.0, Net::Waiting, "join-waiting"),
-                ] {
-                    let actual = render(mode, net, &format!("{prefix}-{state}"), false);
-                    for (actual, expected) in actual[6..].iter().zip(&off[6..]) {
-                        for (actual, expected) in actual.iter().zip(expected) {
-                            assert!(
-                                (actual - expected).abs() < 0.001,
-                                "status position changes in {prefix}-{state}: {actual} vs {expected}"
-                            );
-                        }
-                    }
-                }
-            }
+            let release = PointerInput {
+                pos,
+                released: Some(morf::Button::Primary),
+                ..PointerInput::default()
+            };
+            frame(&mut ui, &mut v, SIZE, release.into());
         }
     }
 
+    /// Axiom: a paste longer than the cap stores at most the cap.
     #[test]
-    fn wheel_moves_overflowing_listener_strips_sideways() {
-        let shared = Shared::default();
-        shared
-            .talkers
-            .lock()
-            .unwrap()
-            .extend((0..6).map(|n| relay_core::Talker {
-                id: n.to_string(),
-                slot: n + 1,
-                name: format!("Listener {n}"),
-                plugin: false,
-                stereo: false,
-                active: true,
-                peak: [0.0, 0.0],
-                gain_db: 0.0,
-                muted: false,
-            }));
-        let (mut ui, fonts) = (Ui::new(PIXEL_THEME), load_fonts());
-        let mut view = View::default();
-        let size = morf::layout::Size::new(250.0, 100.0);
-        let mut draw = |input| {
-            let root = microphones(&mut ui, &shared, &fonts, &mut view);
-            ui.frame(root, Some(size), input, 0.016).unwrap();
-        };
-        draw(morf::input::Input::default());
-        draw(morf::input::Input {
-            pointer: morf::input::PointerInput {
-                pos: Some(Point::new(20.0, 30.0)),
-                ..Default::default()
+    fn long_paste_is_capped() {
+        let (mut ui, mut v) = (Ui::default(), Relay::new(params(), None));
+        v.shared.set_text(&v.shared.room, "");
+        frame(&mut ui, &mut v, SIZE, Input::default());
+        click(&mut ui, &mut v, SIZE, "room");
+        frame(
+            &mut ui,
+            &mut v,
+            SIZE,
+            Input {
+                paste: Some("x".repeat(FIELD_MAX_CHARS * 4)),
+                ..Input::default()
             },
-            wheel: morf::geometry::Vec2::new(0.0, 40.0),
-            ..Default::default()
-        });
-        draw(morf::input::Input::default());
-        assert_eq!(view.mic_scroll, 1);
-        assert!(ui.scene().unwrap().surface("mic-3").is_some());
-        assert!(ui.scene().unwrap().surface("mic-0").is_none());
+        );
+        assert_eq!(v.room.chars().count(), FIELD_MAX_CHARS);
+    }
+
+    /// Axiom: the eye toggles the password between dots and text.
+    #[test]
+    fn eye_reveals_password() {
+        let (mut ui, mut v) = (Ui::default(), Relay::new(params(), None));
+        v.shared.set_text(&v.shared.password, "hunter2");
+        frame(&mut ui, &mut v, SIZE, Input::default());
+        assert!(ui_secret(&mut ui), "hidden at first");
+        click(&mut ui, &mut v, SIZE, "pass-eye");
+        frame(&mut ui, &mut v, SIZE, Input::default());
+        assert!(!ui_secret(&mut ui), "shown after the eye");
+    }
+
+    fn ui_secret(ui: &mut Ui) -> bool {
+        ui.local::<TextInputState>("pass").secret
+    }
+
+    /// Axiom: typed text reaches the room field and is saved once Enter is
+    /// pressed.
+    #[test]
+    fn typing_and_enter_save_the_room() {
+        let (mut ui, mut v) = (Ui::default(), Relay::new(params(), None));
+        v.shared.set_text(&v.shared.room, "");
+        frame(&mut ui, &mut v, SIZE, Input::default());
+        click(&mut ui, &mut v, SIZE, "room");
+        frame(
+            &mut ui,
+            &mut v,
+            SIZE,
+            Input {
+                text: "jam".into(),
+                ..Input::default()
+            },
+        );
+        assert_eq!(v.room, "jam");
+        let enter = morf::KeyPress {
+            key: Key::Enter,
+            mods: morf::Mods::default(),
+        };
+        frame(
+            &mut ui,
+            &mut v,
+            SIZE,
+            Input {
+                keys: vec![enter],
+                ..Input::default()
+            },
+        );
+        assert_eq!(Shared::text(&v.shared.room), "jam");
+        assert!(v.room_edit.is_none());
+    }
+
+    /// Renders both styles and checks the background matches the palette.
+    #[test]
+    fn snapshot_renders() {
+        for standard in [false, true] {
+            let p = params();
+            *p.standard_ui.write().unwrap() = standard;
+            let (mut ui, mut v) = (Ui::default(), Relay::new(p, None));
+            v.shared.peaks.push([0.7, 0.0, 0.0, 0.2]);
+            frame(&mut ui, &mut v, SIZE, Input::default());
+            let px = frame(&mut ui, &mut v, SIZE, Input::default());
+            let bg = BG.to_srgb_rgba8();
+            assert!(
+                px[..3]
+                    .iter()
+                    .zip(&bg[..3])
+                    .all(|(a, b)| a.abs_diff(*b) <= 2),
+                "corner is BG: {:?}",
+                &px[..4]
+            );
+        }
+    }
+
+    /// End-to-end headless + live Vulkan `MorfEditor` integration test for RELAY:
+    /// - opens cleanly at 1x and 2x HiDPI and fills the full physical framebuffer;
+    /// - holds 0 Hz idle when untouched;
+    /// - wakes on meter changes (`TypedBridge::push_meter` & `Shared::peaks`) and
+    ///   parameter changes (`TypedBridge::set_from_host` & `RelayParams::set_normalized`);
+    /// - submits real encoded GPU frames (`last_gpu_receipt().is_some()`, `primitive_count > 0`,
+    ///   and `hardware_dispatched == true` when Vulkan hardware is available).
+    #[test]
+    fn morf_editor_headless_hidpi_idle_wake_and_gpu_submit() {
+        for (logical, scale) in [(SIZE, 1.0_f64), (MIN_SIZE, 2.0_f64), (SIZE, 2.0_f64)] {
+            let p = params();
+            p.link.0.set_text(&p.link.0.room, "quiet-dusty-papaya");
+            p.link.0.set_text(&p.link.0.password, "hunter2");
+            let view = Relay::new(Arc::clone(&p), None);
+            let bridge = view.bridge().clone();
+            let mut ed = MorfEditor::open(
+                ParentWindow::Headless,
+                logical.0,
+                logical.1,
+                scale,
+                "RELAY",
+                view,
+            )
+            .expect("MorfEditor::open succeeds");
+            ed.attach_typed_bridge(&bridge);
+            let wake = ed.wake_handle();
+            *p.link.0.ui_wake.lock().unwrap() = Some(Box::new(move || wake.wake()));
+
+            // 1. First frame renders cleanly at exact 1x / 2x physical dimensions.
+            assert!(ed.tick(1.0 / 60.0).expect("initial tick renders"));
+            assert_eq!(ed.check_size_constraint(100, 50), MIN_SIZE);
+            let (exp_w, exp_h) = (
+                (f64::from(logical.0) * scale).round() as usize,
+                (f64::from(logical.1) * scale).round() as usize,
+            );
+            let px = ed
+                .window()
+                .headless_pixels()
+                .expect("headless pixels present");
+            assert_eq!(px.len(), exp_w * exp_h * 4);
+            let bg = BG.to_srgb_rgba8();
+            assert!(
+                px[..3]
+                    .iter()
+                    .zip(&bg[..3])
+                    .all(|(a, b)| a.abs_diff(*b) <= 2),
+                "logical={logical:?} scale={scale}: corner pixel matches RELAY BG: {:?}",
+                &px[..4]
+            );
+            // Verify non-background pixels appear in the right half (meters) too — catches 1x/2x scale clipping.
+            let right_non_bg = (0..exp_h)
+                .flat_map(|y| (exp_w / 2..exp_w).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let i = (y * exp_w + x) * 4;
+                    px[i]
+                        .abs_diff(bg[0])
+                        .max(px[i + 1].abs_diff(bg[1]))
+                        .max(px[i + 2].abs_diff(bg[2]))
+                        > 8
+                })
+                .count();
+            assert!(
+                right_non_bg > 500,
+                "logical={logical:?} scale={scale}: expected rendered right-side controls/meters, got {right_non_bg} px"
+            );
+
+            // 2. Real encoded GPU frame submitted (+ hardware Vulkan dispatch on RX 6600 when available).
+            let receipt = ed
+                .last_gpu_receipt()
+                .expect("MorfEditor must submit a real GPU frame on first tick");
+            assert_eq!(receipt.viewport, [exp_w as u32, exp_h as u32]);
+            assert!(
+                receipt.primitive_count > 0
+                    && receipt.style_count > 0
+                    && receipt.uploaded_bytes > 0
+                    && receipt.draw_calls >= 1,
+                "logical={logical:?} scale={scale}: expected non-empty GPU submission, got {receipt:?}"
+            );
+            if ed.gpu_backend() == GpuActiveBackend::Vulkan {
+                assert!(
+                    receipt.hardware_dispatched,
+                    "logical={logical:?} scale={scale}: Vulkan backend must hardware-dispatch RELAY frame: {receipt:?}"
+                );
+                let dev = ed
+                    .gpu_presenter_mut()
+                    .vulkan_device_mut()
+                    .expect("vulkan device available");
+                let adapter = dev.adapter().name.clone();
+                // morf-hal-native's readback staging buffer is 4 MiB (4_194_304 B).
+                let readback_bytes = exp_w * exp_h * 8;
+                if readback_bytes <= 4 * 1024 * 1024 {
+                    let gpu_f16 = dev
+                        .read_target_rgba16f()
+                        .expect("vulkan target readback succeeds");
+                    assert_eq!(gpu_f16.len(), exp_w * exp_h * 4);
+                    assert!(
+                        gpu_f16.iter().any(|&v| v != 0),
+                        "vulkan readback framebuffer must be non-empty"
+                    );
+                }
+                eprintln!(
+                    "RELAY MorfEditor live Vulkan ({adapter}) logical={logical:?} scale={scale}x: {exp_w}x{exp_h}, {} prims, {} styles, {} draws, {} atlas uploads",
+                    receipt.primitive_count,
+                    receipt.style_count,
+                    receipt.draw_calls,
+                    receipt.atlas_uploads
+                );
+            }
+
+            // 3. True 0 Hz idle when untouched.
+            let _ = ed.window_mut().wait_events_timeout(Some(0));
+            assert!(
+                !ed.tick(1.0 / 60.0).expect("idle tick"),
+                "logical={logical:?} scale={scale}: untouched RELAY editor must hold 0 Hz idle"
+            );
+            assert!(
+                !ed.window_mut().wait_events_timeout(Some(0)),
+                "logical={logical:?} scale={scale}: idle editor must have no spurious wake pending"
+            );
+
+            // 4. Wakes on parameter change via TypedBridge AND via RelayParams::set_normalized.
+            bridge.set_from_host(P::Output, 0.25);
+            assert!(
+                ed.window_mut().wait_events_timeout(Some(0)),
+                "logical={logical:?} scale={scale}: TypedBridge param update must signal OS wake handle"
+            );
+            assert!(
+                ed.tick(1.0 / 60.0).expect("bridge param wake tick"),
+                "logical={logical:?} scale={scale}: editor must render after TypedBridge param change"
+            );
+            assert!(
+                !ed.tick(1.0 / 60.0).expect("post-param idle tick"),
+                "logical={logical:?} scale={scale}: editor returns to 0 Hz idle after param redraw"
+            );
+
+            p.set_normalized(P::Input.into(), 0.75);
+            assert!(
+                ed.tick(1.0 / 60.0).expect("host param epoch wake tick"),
+                "logical={logical:?} scale={scale}: editor must render after host parameter_edit_epoch bump"
+            );
+            assert!(
+                !ed.tick(1.0 / 60.0).expect("post-epoch idle tick"),
+                "logical={logical:?} scale={scale}: editor returns to 0 Hz idle after host param redraw"
+            );
+
+            // 5. Wakes on meter peak via TypedBridge::push_meter and animates until meters decay to 0 Hz.
+            bridge.push_meter(Peak::OutL as usize, 0.75);
+            assert!(
+                ed.window_mut().wait_events_timeout(Some(0)),
+                "logical={logical:?} scale={scale}: TypedBridge meter push must signal OS wake handle"
+            );
+            assert!(
+                ed.tick(1.0 / 60.0).expect("meter wake tick"),
+                "logical={logical:?} scale={scale}: editor must render after meter peak"
+            );
+            assert!(
+                ed.driver().wants_frame(),
+                "logical={logical:?} scale={scale}: falling meter must keep requesting frames"
+            );
+            // Advance meter ballistics past hold + decay back to FLOOR -> 0 Hz idle.
+            {
+                let view = ed.driver_mut().view_mut();
+                view.last -= Duration::from_secs(5);
+                view.rails
+                    .iter_mut()
+                    .for_each(|r| r.held -= Duration::from_secs(5));
+            }
+            for _ in 0..40 {
+                ed.driver_mut().view_mut().last -= Duration::from_millis(100);
+                let _ = ed.tick(1.0 / 60.0).expect("decay tick");
+            }
+            assert!(
+                !ed.driver().wants_frame(),
+                "logical={logical:?} scale={scale}: settled meters must stop requesting frames"
+            );
+            assert!(
+                !ed.tick(1.0 / 60.0).expect("post-decay 0 Hz idle tick"),
+                "logical={logical:?} scale={scale}: editor must return to 0 Hz idle after meters fall to floor"
+            );
+
+            // 6. Link thread wake via Shared::set_net signals the wake handle and renders.
+            p.link.0.set_net(Net::Waiting);
+            assert!(
+                ed.window_mut().wait_events_timeout(Some(0)),
+                "logical={logical:?} scale={scale}: link state change must signal OS wake handle"
+            );
+            assert!(
+                ed.tick(1.0 / 60.0).expect("link wake tick"),
+                "logical={logical:?} scale={scale}: editor must render after link state change"
+            );
+            assert!(
+                !ed.tick(1.0 / 60.0).expect("post-link idle tick"),
+                "logical={logical:?} scale={scale}: editor returns to 0 Hz idle after link redraw"
+            );
+
+            // 7. Stop flag terminates MorfEditor::run cleanly and detaches ui_wake.
+            let stop = AtomicBool::new(true);
+            ed.run(&stop).expect("run exits cleanly when stop is set");
+            *p.link.0.ui_wake.lock().unwrap() = None;
+            ed.close();
+        }
     }
 }
