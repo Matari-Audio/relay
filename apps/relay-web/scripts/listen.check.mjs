@@ -13,7 +13,7 @@ function page(servers = []) {
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, {
       value: "", min: -60, options: [], style: { setProperty() {} },
-      setAttribute() {}, classList: { toggle() {} },
+      setAttribute() {}, classList: { toggle() {} }, replaceChildren() {}, querySelector: (sel) => element(`${id}>${sel}`), querySelectorAll: () => [],
     });
     return elements.get(id);
   };
@@ -33,7 +33,7 @@ function page(servers = []) {
   }
   const socket = { readyState: 1, send: (message) => sent.push(JSON.parse(message)) };
   const context = vm.createContext({
-    document: { getElementById: element }, window: {}, localStorage: {},
+    document: { getElementById: element, addEventListener() {} }, window: {}, localStorage: {},
     location: { pathname: "/test-room" }, performance: { now: () => 100 },
     RTCPeerConnection: Peer, WebSocket: { OPEN: 1 }, slug: (s) => s, auth: async () => "0123456789abcdef",
     setTimeout: (fn) => { timers.add(fn); return fn; }, clearTimeout: (fn) => timers.delete(fn),

@@ -2,6 +2,10 @@
 import { auth, slug } from "/tag.js";
 
 const $ = (id) => document.getElementById(id);
+// ?demo: a simulated full room for design review. Never opens a socket.
+const demo = /[?&]demo(&|=|$)/.test(location.search ?? "");
+// Previews on workers.dev serve only this page; signaling stays on the live worker.
+const signal = /\.workers\.dev$/.test(location.hostname ?? "") ? "relay.matari-audio.com" : location.host;
 let room = slug(decodeURIComponent(location.pathname.slice(1)));
 const out = $("out");
 $("room").value = room;
@@ -14,7 +18,7 @@ $("name").onchange = () => {
 };
 window.onpopstate = () => location.reload();
 
-let ws, pc, ctx, src, gain, analysers = [], servers = [], tries = 0, retry, deadline, on = false;
+let ws, pc, ctx, servers = [], tries = 0, retry, deadline, on = false;
 let timing, peerGeneration = 0, offerRequest = 0;
 const elapsed = (at) => at == null || !timing ? null : Math.round(at - timing.start);
 out.onplaying = () => { if (timing && pc?.connectionState === "connected") timing.audio ??= performance.now(); };
@@ -44,21 +48,198 @@ window.relayDiagnostics = async () => {
 };
 // Talk: the mic stream while on, its level meter, and whether this room's
 // plugin can hear browsers (older RELAYs offer a send-only track).
-let mic, micLevel, canTalk = true, micRequest = 0;
+let mic, micLevel, canTalk = true, micRequest = 0, demoMic = false;
 
-// The volume fader, dB; the bottom stop mutes. Remembered per browser.
-const vol = $("vol");
-const linear = () => (+vol.value <= +vol.min ? 0 : 10 ** (vol.value / 20));
-function volume() {
-  const db = +vol.value;
-  $("gain").textContent = db <= +vol.min ? "−∞" : `${db >= 0 ? "+" : ""}${db.toFixed(1).replace("-", "−")}`;
-  gain?.gain.setTargetAtTime(linear(), ctx.currentTime, 0.02);
-  try { localStorage.volume = vol.value; } catch {}
+// ---- Your mix -------------------------------------------------------------
+// Every fader and meter shares one dB scale; the bottom stop is off.
+const DB_MIN = -60, DB_MAX = 12;
+const frac = (db) => Math.min(1, Math.max(0, (db - DB_MIN) / (DB_MAX - DB_MIN)));
+const lin = (db) => (db <= DB_MIN ? 0 : 10 ** (db / 20));
+const fmt = (db) => (db <= DB_MIN ? "−∞" : `${db > 0 ? "+" : ""}${db.toFixed(1)}`.replace("-", "−"));
+const toDb = (peak) => 20 * Math.log10(peak || 1e-9);
+
+// Audio: each track → analyser (pre-fader) and its gain → bus → master → speakers.
+// tracks: "room" (m-line 0, the host's mix) or a slot number (one person each).
+let bus, master, masterLevel;
+const tracks = new Map();
+// What the host told us: slot → peer id. Unset = old host, play m-line 0 as "Room".
+let slotPeer;
+const peers = new Map();
+let you = null;
+// Local mute/solo/gain per person, remembered per room.
+let prefs = {};
+const loadPrefs = () => { try { prefs = JSON.parse(localStorage[`mix:${room}`] ?? "{}"); } catch { prefs = {}; } };
+const savePrefs = () => { try { localStorage[`mix:${room}`] = JSON.stringify(prefs); } catch {} };
+loadPrefs();
+
+function graph() {
+  if (bus) return;
+  bus = ctx.createGain();
+  master = ctx.createGain();
+  bus.connect(master).connect(ctx.destination);
+  masterLevel = stereo(bus);
+  mixGains();
 }
+
+// Left and right analysers for a node. Mono sources are upmixed so both lanes move.
+function stereo(node) {
+  const up = ctx.createGain(), split = ctx.createChannelSplitter(2);
+  up.channelCount = 2;
+  up.channelCountMode = "explicit";
+  up.channelInterpretation = "speakers";
+  node.connect(up).connect(split);
+  return [0, 1].map((ch) => {
+    const a = ctx.createAnalyser();
+    a.fftSize = 1024;
+    split.connect(a, ch);
+    return a;
+  });
+}
+
+// A fader: range input over the meter track. Double-click: 0 dB. PageUp/Down: 6 dB.
+function fader(input, output, change) {
+  const show = () => {
+    const db = +input.value;
+    input.parentElement?.style.setProperty("--g", frac(db));
+    output.textContent = fmt(db);
+  };
+  input.oninput = () => { show(); change(+input.value); };
+  input.ondblclick = () => { input.value = 0; input.oninput(); };
+  input.onkeydown = (e) => {
+    const step = { PageUp: 6, PageDown: -6 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    input.value = Math.min(DB_MAX, Math.max(DB_MIN, +input.value + step));
+    input.oninput();
+  };
+  show();
+}
+
+const vol = $("vol");
+let muteAll = false;
 try { if (localStorage.volume) vol.value = localStorage.volume; } catch {}
-vol.oninput = volume;
-vol.ondblclick = () => { vol.value = 0; volume(); };
-volume();
+fader(vol, $("gain"), () => {
+  try { localStorage.volume = vol.value; } catch {}
+  mixGains();
+});
+$("mute-all").onclick = () => {
+  muteAll = !muteAll;
+  $("mute-all").setAttribute("aria-pressed", String(muteAll));
+  $("master").classList.toggle("off", muteAll);
+  mixGains();
+};
+
+// Shape says what a source is: the host's DAW is the house the session lives in, plugins are
+// nine-lobed like a knob, listeners are four-leaf, the host mix is a burst. Muted is a plain circle.
+const SHAPES = { host: "pentagon", plugin: "cookie-9", web: "clover-4", room: "soft-burst" };
+const shape = (kind) => `var(--m3-${SHAPES[kind] ?? "circle"})`;
+
+function person(id) {
+  const p = peers.get(id) ?? { id, kind: id === 0 ? "host" : "plugin" };
+  const label = p.kind === "host" ? "Host" : p.name || (p.kind === "web" ? `Listener ${id}` : `Plugin ${id}`);
+  const sub = p.kind === "host" ? "DAW" : p.kind === "web" ? "Mic" : "Plugin";
+  return { ...p, label, sub };
+}
+
+// Strips on screen: key → { el, pref, level state }.
+const strips = new Map();
+function strip(key, who) {
+  let s = strips.get(key);
+  if (!s) {
+    const el = $("strip-tpl").content.firstElementChild.cloneNode(true);
+    s = { el, lanes: lanes(el), turn: 0, turned: 0 };
+    const input = el.querySelector("input");
+    fader(input, el.querySelector("output"), (db) => { s.pref.db = db; savePrefs(); mixGains(); });
+    for (const kind of ["mute", "solo"]) {
+      el.querySelector(`.${kind}`).onclick = () => { s.pref[kind] = !s.pref[kind]; savePrefs(); mixGains(); };
+    }
+    strips.set(key, s);
+  }
+  if (s.label !== who.label) {
+    s.label = who.label;
+    s.pref = prefs[who.label] ??= { db: 0, mute: false, solo: false };
+    const { el } = s, input = el.querySelector("input");
+    el.className = `strip ${who.kind}`;
+    el.querySelector(".who b").textContent = who.label;
+    el.querySelector(".who small").textContent = who.sub;
+    const av = el.querySelector(".av");
+    av.style.setProperty("--sh", shape(who.kind));
+    const icon = who.kind === "room" ? "group" : who.kind !== "web" ? "piano" : who.name ? "" : "mic";
+    if (icon) av.innerHTML = `<span class="ms f">${icon}</span>`;
+    else av.textContent = who.name.slice(0, 1).toUpperCase();
+    input.setAttribute("aria-label", `${who.label} volume`);
+    el.querySelector(".mute").setAttribute("aria-label", `Mute ${who.label}`);
+    el.querySelector(".solo").setAttribute("aria-label", `Solo ${who.label}`);
+    input.value = s.pref.db;
+    input.oninput();
+  }
+  return s;
+}
+
+// Rebuild strips and listener chips from the roster and the slot map.
+function render() {
+  const shown = !on ? [] : slotPeer
+    ? [...slotPeer].sort((a, b) => a[0] - b[0]).map(([slot, id]) => [slot, person(id)])
+    : [["room", { kind: "room", label: "Room", sub: "Host mix" }]];
+  for (const key of strips.keys()) if (!shown.some(([k]) => k === key)) strips.delete(key);
+  const els = shown.map(([key, who]) => strip(key, who).el);
+  $("strips").replaceChildren($("master"), ...els);
+  const sending = new Set(slotPeer?.values() ?? [0]);
+  const listening = [...peers.values()].filter((p) => !sending.has(p.id)).map((p) => {
+    const li = document.createElement("li"), who = person(p.id);
+    if (p.id === you) li.className = "me";
+    const avatar = li.appendChild(document.createElement("i"));
+    avatar.textContent = (who.name || who.label).slice(0, 1).toUpperCase();
+    avatar.style.setProperty("--sh", shape(who.kind));
+    li.append(p.id === you ? `${who.label} (you)` : who.label);
+    return li;
+  });
+  $("who").replaceChildren(...listening);
+  $("who").hidden = !listening.length;
+  $("chips").hidden = $("count").hidden = !on;
+  $("count").textContent = `${peers.size} in room`;
+  $("locked").hidden = !$("pw").value;
+  mixGains();
+}
+
+// Solo is local: while anything is soloed, everything else is silent for you.
+function mixGains() {
+  const all = [...strips.values()], soloing = all.some((s) => s.pref.solo);
+  for (const [key, s] of strips) {
+    s.off = s.pref.mute || (soloing && !s.pref.solo);
+    s.el.classList.toggle("off", s.off);
+    s.el.querySelector(".mute").setAttribute("aria-pressed", String(s.pref.mute));
+    s.el.querySelector(".solo").setAttribute("aria-pressed", String(s.pref.solo));
+    tracks.get(key)?.gain.gain.setTargetAtTime(s.off ? 0 : lin(s.pref.db), ctx.currentTime, 0.02);
+  }
+  master?.gain.setTargetAtTime(muteAll ? 0 : lin(+vol.value), ctx.currentTime, 0.02);
+}
+
+// Play through Web Audio so faders work everywhere (iOS ignores <audio>.volume).
+// Each remote stream keeps a muted element: Chrome only feeds a remote stream
+// to Web Audio while an element holds it.
+function attach(key, stream) {
+  graph();
+  const old = tracks.get(key);
+  old?.src.disconnect();
+  const audio = old?.audio ?? (key === "room" ? out : document.createElement("audio"));
+  audio.muted = true;
+  audio.srcObject = stream;
+  const src = ctx.createMediaStreamSource(stream), level = stereo(src), gain = ctx.createGain();
+  src.connect(gain).connect(bus);
+  tracks.set(key, { audio, src, level, gain });
+  render();
+  return audio;
+}
+
+function detach() {
+  for (const t of tracks.values()) {
+    t.src.disconnect();
+    t.audio.srcObject = null;
+  }
+  tracks.clear();
+  slotPeer = undefined;
+}
 
 function detail(text = "") {
   $("detail").textContent = text;
@@ -68,23 +249,16 @@ function detail(text = "") {
 
 function status(text, lamp = "") {
   $("status").textContent = text;
-  $("lamp").className = `lamp ${lamp}`;
+  $("lamp").className = lamp;
   $("card").classList.toggle("live", lamp === "ok");
 }
 
-// Who is in: the host first, then listeners in join order.
-function roster({ you, peers }) {
-  const kinds = { host: "plugin", web: "browser", plugin: "plugin" };
-  const rows = peers.map((p, i) => {
-    const li = document.createElement("li");
-    const name = p.kind === "host" ? "Host" : p.name
-      ? `${p.name}${p.id === you ? " (you)" : ""}` : p.id === you ? "You" : `Listener ${i}`;
-    for (const t of [name, kinds[p.kind] ?? p.kind]) li.appendChild(document.createElement("span")).textContent = t;
-    return li;
-  });
-  $("count").textContent = peers.length;
-  $("who").replaceChildren($("who").firstElementChild, ...rows);
-  $("who").hidden = !peers.length;
+// Who is in: the host first, then everyone else in join order.
+function roster(m) {
+  you = m.you ?? null;
+  peers.clear();
+  for (const p of m.peers) peers.set(p.id, p);
+  render();
 }
 
 function setOn(v) {
@@ -100,10 +274,7 @@ function closePeer() {
   pc = undefined;
   clearTimeout(conn?.relayRetry);
   conn?.close();
-  out.srcObject = null;
-  src?.disconnect();
-  src = undefined;
-  analysers = [];
+  detach();
 }
 
 function fail(title, message) {
@@ -120,7 +291,7 @@ function waitFor(ms, title, message) {
 async function hello(sock, request) {
   const credentials = await auth(room, $("pw").value);
   if (on && sock === ws && request === offerRequest && sock.readyState === WebSocket.OPEN) {
-    sock.send(JSON.stringify({ t: "hello", kind: "web", auth: credentials, name: $("name").value.trim() }));
+    sock.send(JSON.stringify({ t: "hello", kind: "web", auth: credentials, name: $("name").value.trim(), mix: "sources" }));
   }
 }
 
@@ -138,7 +309,7 @@ function connect() {
   timing = { start: performance.now() };
   let sock;
   try {
-    sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/${room}/peer`);
+    sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${signal}/${room}/peer`);
   } catch {
     return fail("Could not connect", "Check your connection and press Listen to retry.");
   }
@@ -168,12 +339,20 @@ function connect() {
       });
     }
     else if (m.t === "roster") roster(m);
+    else if (m.t === "sources") {
+      slotPeer = new Map(m.slots.map(({ slot, peer }) => [slot, peer]));
+      render();
+    }
     else if (m.code === "no-host") {
       clearTimeout(deadline);
       closePeer();
       status("Waiting for host", "warn");
     }
-    else if (m.code === "denied") { fail("Wrong password", "Check the password and press Listen to retry."); $("pw").focus(); }
+    else if (m.code === "denied") {
+      fail("Wrong password", "Check the password and press Listen to retry.");
+      settings(true);
+      $("pw").focus();
+    }
     else if (m.code === "full") fail("Room is full", "Try again when a place is available.");
   };
   sock.onclose = () => {
@@ -225,10 +404,11 @@ async function answer(sdp, acceptedServers, trickle = false) {
     if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0;
     if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
     const stream = streams[0] ?? new MediaStream([track]);
-    out.srcObject = stream;
+    // relay-slot-<n>: one person (sources hosts); anything else: the host's mix.
+    const slot = /^relay-slot-(\d+)$/.exec(stream.id ?? "")?.[1];
     try {
-      meter(stream);
-      Promise.all([out.play(), ctx.resume()]).then(() => {
+      const audio = attach(slot ? +slot : "room", stream);
+      Promise.all([audio.play(), ctx.resume()]).then(() => {
         if (!on || conn !== pc || sock !== ws) return;
         conn.relayAudioReady = true;
         if (conn.connectionState === "connected") {
@@ -331,64 +511,66 @@ async function candidate({ candidate, ufrag }) {
   await conn.addIceCandidate({ candidate, sdpMid: conn.getTransceivers()[0]?.mid ?? "0" }).catch(() => {});
 }
 
-// Play through Web Audio so the fader works everywhere (iOS ignores
-// <audio>.volume). The element stays attached, muted: Chrome only feeds a
-// remote stream to Web Audio while an element holds it. Meters read after
-// the fader, like the plugin's OUT.
-function meter(stream) {
-  src?.disconnect();
-  out.muted = true;
-  src = ctx.createMediaStreamSource(stream);
-  gain ??= ctx.createGain();
-  gain.disconnect();
-  gain.gain.value = linear();
-  gain.connect(ctx.destination);
-  const split = ctx.createChannelSplitter(2);
-  src.connect(gain).connect(split);
-  analysers = [0, 1].map((ch) => {
-    const a = ctx.createAnalyser();
-    a.fftSize = 1024;
-    split.connect(a, ch);
-    return a;
-  });
-}
-
+// Meters: pre-fader peak per strip, so the level above a lowered fader shows
+// dimmed. Fast attack, ~0.5 s release; peak hold 1.5 s, then falls 20 dB/s.
 const buf = new Float32Array(1024);
-const peaks = [0, 0];
-// Peak hold per rail, dB, like the plugin: holds 1.5 s, then falls 20 dB/s.
-const holds = [-60, -60], held = [0, 0];
-const frac = (db) => Math.min(1, Math.max(0, -db / 60)); // 0 at 0 dB, 1 at the -60 dB floor
-let shown = 0, last = 0;
+function peakOf(analyser) {
+  if (!analyser) return 0;
+  analyser.getFloatTimeDomainData(buf);
+  let p = 0;
+  for (const x of buf) p = Math.max(p, Math.abs(x));
+  return p;
+}
+// Demo levels: phrases with gaps, different per strip.
+const simulate = (key, t) => {
+  const k = typeof key === "number" ? key : 0, phrase = Math.sin(t / 900 + k * 2.1);
+  return phrase < -0.2 ? 0 : (0.12 + 0.2 * Math.sin(t / (180 + k * 37)) ** 2 + Math.random() * 0.2) * (k === 4 ? 0.6 : 1);
+};
+// One meter lane: its element plus peak and hold state.
+const lanes = (el) => [...el.querySelectorAll(".ch")].map((ch) => ({ ch, peak: 0, hold: DB_MIN, held: 0 }));
+function meter(lane, peak, now, dt) {
+  lane.peak = Math.max(peak, lane.peak * 0.93);
+  const db = toDb(lane.peak);
+  if (db >= lane.hold || now - lane.held > 1500) {
+    lane.hold = Math.max(db, lane.hold - 20 * dt, DB_MIN);
+    if (db >= lane.hold) lane.held = now;
+  }
+  const lv = frac(db);
+  lane.ch.style.setProperty("--lv", lv.toFixed(3));
+  lane.ch.style.setProperty("--hold", frac(lane.hold).toFixed(3));
+  return lv;
+}
+let masterLanes, last = 0, rot = 0;
 function draw(now) {
   requestAnimationFrame(draw);
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
-  [0, 1].forEach((i) => {
-    let p = 0;
-    if (analysers[i]) {
-      analysers[i].getFloatTimeDomainData(buf);
-      for (const s of buf) p = Math.max(p, Math.abs(s));
+  const sum = [0, 0];
+  for (const [key, s] of strips) {
+    const levels = tracks.get(key)?.level;
+    const lv = Math.max(...s.lanes.map((lane, i) => {
+      const peak = demo ? simulate(key, now) * (i ? 0.9 + Math.random() * 0.1 : 1) : peakOf(levels?.[i]);
+      if (demo && !s.off) sum[i] += peak * lin(s.pref.db);
+      return meter(lane, peak, now, dt);
+    }));
+    const av = s.el.querySelector(".av");
+    av.style.setProperty("--lv", s.off ? 0 : lv.toFixed(3));
+    // A burst of sound turns the avatar's shape an eighth.
+    if (!s.off && lv > 0.8 && now - s.turned > 700) {
+      s.turned = now;
+      av.style.setProperty("--turn", ++s.turn);
     }
-    peaks[i] = Math.max(p, peaks[i] * 0.93); // fast attack, ~0.5 s release
-    const db = 20 * Math.log10(peaks[i] || 1e-9);
-    if (db >= holds[i] || now - held[i] > 1500) {
-      holds[i] = Math.max(db, holds[i] - 20 * dt, -60);
-      if (db >= holds[i]) held[i] = now;
-    }
-    const lr = i ? "R" : "L";
-    $(`m${lr}`).style.clipPath = `inset(${frac(db) * 100}% 0 0 0)`;
-    $(`h${lr}`).style.transform = `translateY(${frac(holds[i]) * 100}%)`;
-  });
-  if (micLevel) {
-    micLevel.getFloatTimeDomainData(buf);
-    let p = 0;
-    for (const s of buf) p = Math.max(p, Math.abs(s));
-    $("mic").style.setProperty("--lvl", 1 - frac(20 * Math.log10(p || 1e-9)));
   }
-  if (now - shown > 100) {
-    shown = now;
-    const db = 20 * Math.log10(Math.max(...peaks) || 1e-9);
-    $("db").firstChild.textContent = db < -90 ? "−∞ " : `${db.toFixed(1).replace("-", "−")} `;
+  masterLanes ??= lanes($("master"));
+  const lv = Math.max(...masterLanes.map((lane, i) =>
+    meter(lane, demo ? Math.min(1, sum[i]) : peakOf(masterLevel?.[i]), now, dt)));
+  const heard = muteAll ? 0 : lv;
+  rot += heard * 1.4;
+  $("lamp").style.setProperty("--lv", heard.toFixed(3));
+  $("lamp").style.setProperty("--rot", rot.toFixed(1));
+  if (micLevel || demoMic) {
+    const level = demo ? Math.random() * 0.6 : Math.min(1, Math.max(0, toDb(peakOf(micLevel)) / 60 + 1));
+    $("mic").style.setProperty("--lvl", level.toFixed(3));
   }
 }
 requestAnimationFrame(draw);
@@ -402,9 +584,8 @@ function stop() {
   sock?.close();
   closePeer();
   talk(false);
-  peaks.fill(0);
   roster({ peers: [] });
-  status("Ready");
+  status("");
   detail();
 }
 
@@ -418,7 +599,10 @@ $("form").onsubmit = (e) => {
     $("room").value = room;
     history.pushState(null, "", `/${room}`);
     document.documentElement.classList.remove("home");
+    settings(false);
+    loadPrefs();
   }
+  if (demo) return demoRoom(!on);
   if (on) return stop();
   if (!room) return $("room").focus();
   detail();
@@ -452,7 +636,7 @@ $("form").onsubmit = (e) => {
 // press; after that the menu below switches inputs.
 function micButton(state = "") {
   const b = $("mic"), live = !!mic;
-  b.className = state;
+  for (const name of ["asking", "denied"]) b.classList.toggle(name, state === name);
   b.disabled = on && !canTalk;
   b.setAttribute("aria-pressed", String(live));
   b.style.setProperty("--lvl", 0);
@@ -519,6 +703,11 @@ function talk(want) {
 }
 
 $("mic").onclick = () => {
+  if (demo) {
+    demoMic = !demoMic;
+    $("mic").setAttribute("aria-pressed", String(demoMic));
+    return $("mic").style.setProperty("--lvl", 0);
+  }
   if (mic) return talk(false);
   if (!on) $("form").requestSubmit(); // talking implies listening
   if (on) talk(true);
@@ -530,28 +719,80 @@ $("eye").onclick = () => {
   $("pw").type = show ? "text" : "password";
   $("eye").setAttribute("aria-pressed", String(show));
   $("eye").setAttribute("aria-label", show ? "Hide password" : "Show password");
-  $("slash").style.display = show ? "" : "none";
+  $("slash").textContent = show ? "visibility_off" : "visibility";
 };
+$("pw").oninput = () => { $("locked").hidden = !$("pw").value; };
 
-$("copy").onclick = async () => {
-  await navigator.clipboard.writeText(`${location.origin}/${slug($("room").value)}`).catch(() => {});
-  if (!on) status("Link copied");
-};
+// Password, name and microphone: open on the home page and after a wrong password.
+function settings(open) {
+  $("settings").hidden = !open;
+  $("tune").setAttribute("aria-expanded", String(open));
+}
+$("tune").onclick = () => settings($("settings").hidden);
+
+// Invite: the link (split button's leading half, and the toolbar), plus a menu.
+const link = () => `${location.origin}/${slug($("room").value)}`;
+async function copy(text, button) {
+  await navigator.clipboard.writeText(text).catch(() => {});
+  const icon = button.querySelector(".ms"), was = icon.textContent;
+  icon.textContent = "check";
+  setTimeout(() => { icon.textContent = was; }, 1500);
+}
+function menu(open) {
+  $("menu").hidden = !open;
+  $("more").setAttribute("aria-expanded", String(open));
+  if (open) {
+    $("copy-pw").hidden = !$("pw").value;
+    $("share").hidden = typeof navigator.share !== "function";
+    $("menu").querySelector("button:not([hidden])")?.focus();
+  }
+}
+$("copy").onclick = () => copy(link(), $("copy"));
+$("more").onclick = (e) => { e.stopPropagation(); menu($("menu").hidden); };
+$("copy-pw").onclick = () => { copy($("pw").value, $("copy-pw")); menu(false); };
+$("share").onclick = () => { navigator.share({ title: `RELAY: ${room}`, url: link() }).catch(() => {}); menu(false); };
+document.addEventListener("click", (e) => { if (!$("menu").hidden && !$("menu").contains(e.target)) menu(false); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("menu").hidden) { menu(false); $("more").focus(); } });
 
 setInterval(() => ws?.readyState === 1 && ws.send("ping"), 30_000);
-// Incoming bitrate: the host adapts it to the slowest listener's line.
+// Incoming bitrate (all tracks) and route: the host adapts bitrate to the slowest listener's line.
 let rxBytes = 0;
 setInterval(async () => {
-  let bytes = 0;
-  (await pc?.getStats().catch(() => undefined))?.forEach((r) => {
-    if (r.type === "inbound-rtp" && r.kind === "audio") bytes = r.bytesReceived;
+  if (demo) return;
+  const report = await pc?.getStats().catch(() => undefined);
+  let bytes = 0, route = "";
+  report?.forEach((r) => {
+    if (r.type === "inbound-rtp" && r.kind === "audio") bytes += r.bytesReceived;
+    if (r.type === "transport") route = report.get(report.get(r.selectedCandidatePairId)?.remoteCandidateId)?.candidateType ?? "";
   });
   const kbps = Math.round(((bytes - rxBytes) * 8) / 1000);
   rxBytes = bytes;
   $("kbps").textContent = pc && kbps > 0 ? `${kbps} kbps` : "";
+  $("kbps").hidden = !$("kbps").textContent;
+  if (pc) $("route").textContent = route === "relay" ? "Relayed" : "Direct";
 }, 1000);
-if (!room) {
+
+// ?demo: a host, two plugins and a talking listener, with simulated levels.
+function demoRoom(want) {
+  setOn(want);
+  if (!want) { slotPeer = undefined; roster({ peers: [] }); return status(""); }
+  room ||= "demo-session";
+  $("room").value = room;
+  document.documentElement.classList.remove("home");
+  loadPrefs();
+  status("Live", "ok");
+  $("kbps").textContent = "256 kbps";
+  $("kbps").hidden = false;
+  $("route").textContent = "Direct";
+  slotPeer = new Map([[1, 0], [2, 2], [3, 3], [4, 5]]);
+  roster({ you: 6, peers: [{ id: 0, kind: "host" }, { id: 2, kind: "plugin" }, { id: 3, kind: "plugin" },
+    { id: 5, kind: "web", name: "Maya" }, { id: 6, kind: "web", name: $("name").value || "Sam" }, { id: 7, kind: "web", name: "Theo" }] });
+}
+
+if (!room && !demo) {
   $("label").textContent = "Join";
+  settings(true);
   if (window.self === window.top) $("room").focus();
 }
 micButton();
+if (demo) demoRoom(true);

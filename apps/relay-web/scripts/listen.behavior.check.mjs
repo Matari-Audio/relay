@@ -19,7 +19,9 @@ function browser({ webRtc = true, constructorThrows = false, rejectOffer = false
       style: { setProperty() {} }, classList: { toggle() {}, remove() {} },
       setAttribute(key, value) { attributes.set(key, value); },
       getAttribute(key) { return attributes.get(key); },
-      focus() { this.focused = true; }, replaceChildren() {}, appendChild() { return {}; },
+      focus() { this.focused = true; }, replaceChildren() {}, appendChild() { return element(`${id}+`); }, append() {},
+      querySelector: (sel) => element(`${id}>${sel}`), querySelectorAll: () => [], contains: () => false,
+      content: { firstElementChild: { cloneNode: () => element("strip") } },
       play: () => rejectPlayback ? Promise.reject(Error("playback blocked")) : Promise.resolve(),
       });
     }
@@ -57,10 +59,10 @@ function browser({ webRtc = true, constructorThrows = false, rejectOffer = false
     createChannelSplitter() { return node(); }
     createAnalyser() { return node(); }
   }
-  const topWindow = {};
+  const topWindow = {}, storage = {};
   const context = vm.createContext({
-    document: { getElementById: element, createElement: () => element("created"), documentElement: { classList: { remove() {} } } },
-    window: { RTCPeerConnection: webRtc ? Peer : undefined, top: topWindow, self: embedded ? {} : topWindow }, localStorage: {}, location: { pathname, protocol: "https:", host: "relay.test" },
+    document: { getElementById: element, createElement: () => element("created"), documentElement: { classList: { remove() {} } }, addEventListener() {} },
+    window: { RTCPeerConnection: webRtc ? Peer : undefined, top: topWindow, self: embedded ? {} : topWindow }, localStorage: storage, location: { pathname, protocol: "https:", host: "relay.test" },
     performance: { now: () => now }, WebSocket: Socket, AudioContext: Audio,
     navigator: { mediaDevices: {
       getUserMedia: () => new Promise((resolve, reject) => micRequests.push({ resolve, reject })),
@@ -72,7 +74,7 @@ function browser({ webRtc = true, constructorThrows = false, rejectOffer = false
   });
   vm.runInContext(source, context);
   return {
-    elements, sockets, micRequests,
+    elements, sockets, micRequests, storage,
     get peers() { return peers.filter((peer) => peer.connectionState !== "closed"); },
     click: () => element("form").onsubmit({ preventDefault() {} }),
     status: () => element("status").textContent,
@@ -244,4 +246,20 @@ test("the latest overlapping microphone request wins", async () => {
   assert.equal(page.elements.get("mic").getAttribute("aria-pressed"), "true");
   page.click();
   assert.equal(current.track.stopped, true);
+});
+
+test("asks for per-person sources and keeps each person's mute per room", async () => {
+  const page = browser();
+  page.click();
+  const socket = page.sockets[0];
+  socket.message({ t: "ice", servers: [] });
+  await flush();
+  assert.equal(socket.sent.find((m) => m.t === "hello").mix, "sources");
+  socket.message(offer);
+  await flush();
+  socket.message({ t: "roster", you: 4, peers: [{ id: 0, kind: "host" }, { id: 4, kind: "web", name: "Me" }] });
+  socket.message({ t: "sources", slots: [{ slot: 1, peer: 0 }] });
+  page.elements.get("strip>.mute").onclick();
+  assert.equal(JSON.parse(page.storage["mix:test-room"]).Host.mute, true);
+  assert.equal(page.elements.get("count").textContent, "2 in room");
 });

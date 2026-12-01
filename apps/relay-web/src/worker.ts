@@ -195,6 +195,12 @@ export class Room extends DurableObject<Env> {
         && typeof msg.candidate === "string" && msg.candidate.length <= 2048
         && typeof msg.ufrag === "string" && /^[a-zA-Z0-9+/]{4,256}$/.test(msg.ufrag)) {
         send(to, { t: "candidate", candidate: msg.candidate, ufrag: msg.ufrag });
+      } else if (msg.t === "sources" && this.host() === ws && to?.readyState === WebSocket.OPEN
+        && (to.deserializeAttachment() as { in?: boolean }).in
+        && Array.isArray(msg.slots) && msg.slots.length <= 8
+        && msg.slots.every((s: any) => Number.isInteger(s?.slot) && s.slot >= 1 && s.slot <= 8
+          && Number.isInteger(s.peer) && s.peer >= 0)) {
+        send(to, { t: "sources", slots: msg.slots.map((s: any) => ({ slot: s.slot, peer: s.peer })) });
       }
       return;
     }
@@ -203,7 +209,9 @@ export class Room extends DurableObject<Env> {
       const { kind, auth } = msg;
       if ((kind !== "web" && kind !== "plugin") || typeof auth !== "string" || !/^[0-9a-f]{16}$/.test(auth)) return;
       ws.serializeAttachment({ ...tag, kind, name: kind === "web" ? cleanName(msg.name) : "" });
-      if (host) send(host, { t: "hello", id: tag.id, kind, auth });
+      // `mix: "sources"`: this browser can play one track per person (docs/specs/m3-listen-room.md).
+      const mix = kind === "web" && msg.mix === "sources" ? { mix: "sources" } : {};
+      if (host) send(host, { t: "hello", id: tag.id, kind, auth, ...mix });
       else send(ws, { t: "error", code: "no-host" });
     } else if (msg.t === "name" && tag.kind === "web") {
       const name = cleanName(msg.name);
