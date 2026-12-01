@@ -1286,10 +1286,10 @@ dependencies = [
 name = "moose-morf"
 version = "2.0.0"
 dependencies = [
+ "moose-core",
+ "moose-params",
  "morf",
- "morf-core",
  "morf-hal-native",
- "morf-layout",
  "morf-os",
 ]
 

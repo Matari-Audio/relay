@@ -104,21 +104,6 @@ pub struct RelayParams {
     pub link: Session,
 }
 
-impl RelayParams {
-    /// A parameter's current normalized `[0.0, 1.0]` value as the host holds it.
-    pub(crate) fn normalized(&self, p: P) -> f64 {
-        match p {
-            P::Mode => f64::from(self.mode.index()) / 2.0,
-            P::Quality => f64::from(self.quality.index()) / 3.0,
-            P::MuteInput => f64::from(u8::from(self.mute_input.value())),
-            P::MuteOutput => f64::from(u8::from(self.mute_output.value())),
-            P::Passthrough => f64::from(u8::from(self.passthrough.value())),
-            P::Output => ui::db_to_unit(moose::params::FloatParamReadF32::value(&self.output)),
-            P::Input => ui::db_to_unit(moose::params::FloatParamReadF32::value(&self.input)),
-        }
-    }
-}
-
 /// The editor's and link's handle on [`Shared`]; saves room, password,
 /// direct host and the room's host key with the project.
 ///
@@ -369,7 +354,8 @@ impl Plugin for Relay {
         let epoch = params.output.parameter_edit_epoch();
         if epoch != state.ui_epoch {
             for p in ALL_PARAMS {
-                state.bridge.set_from_host(p, params.normalized(p) as f32);
+                let norm = params.get_normalized(p.into()).unwrap_or(0.0);
+                state.bridge.set_from_host(p, norm as f32);
             }
             state.ui_epoch = epoch;
         }
