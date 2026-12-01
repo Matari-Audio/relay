@@ -12,7 +12,7 @@ use moose::morf::{Bridge, MorfEditor};
 use moose_core::editor::{Editor, IntoEditor};
 use morf::geometry::kurbo::Shape as _;
 use morf::prelude::*;
-use relay_core::{Net, Peak, Shared};
+use relay_core::{Net, Shared};
 
 use crate::{P, RelayParams};
 
@@ -176,6 +176,8 @@ struct View {
     link: Option<LinkState>,
     /// Highest IN and OUT since the last reset, linear.
     max: [f32; 2],
+    /// Block peaks taken from the audio thread, not yet drawn.
+    peaks: [f32; 4],
     last: Instant,
 }
 
@@ -206,6 +208,7 @@ impl Default for View {
             dirty: false,
             link: None,
             max: [0.0; 2],
+            peaks: [0.0; 4],
             last: now,
         }
     }
@@ -224,6 +227,7 @@ impl View {
 
     fn changed(&mut self, shared: &Shared, standard: bool) -> bool {
         let dirty = std::mem::take(&mut self.dirty);
+        shared.peaks.take_into(&mut self.peaks);
         let address = Shared::text(&shared.address);
         let talkers = shared.talkers.lock().unwrap();
         let link = LinkState {
@@ -258,7 +262,7 @@ impl View {
             || self.password_edit.is_some()
             || self.rails.iter().any(Rail::animating)
             || self.mic_open
-            || shared.peaks.iter().any(|p| p.load(Relaxed) != 0)
+            || self.peaks.iter().any(|&p| p != 0.0)
     }
 }
 
@@ -275,8 +279,9 @@ fn load(bytes: &'static [u8]) -> Font {
     Font::new(bytes).expect("bundled font parses")
 }
 
-fn new_ui() -> (Ui, Fonts) {
-    let fonts = Fonts {
+/// Parsed on the first frame, not when the host makes the plugin.
+fn load_fonts() -> Fonts {
+    Fonts {
         bold: load(BOLD),
         mono: load(MONO),
         semibold: load(SEMIBOLD),
@@ -284,8 +289,7 @@ fn new_ui() -> (Ui, Fonts) {
         departure: load(DEPARTURE),
         icons: load(ICONS),
         pixel: Cell::new(true),
-    };
-    (Ui::new(PIXEL_THEME).font(fonts.departure.clone()), fonts)
+    }
 }
 
 pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
@@ -297,7 +301,7 @@ pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
         .ok();
     let shared = Arc::clone(&params.link.0);
     let settings = Arc::clone(&params);
-    let (ui, fonts) = new_ui();
+    let mut fonts = None;
     let view = Arc::new(Mutex::new(View {
         room: Shared::text(&shared.room),
         password: Shared::text(&shared.password),
@@ -306,14 +310,16 @@ pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
     let polled_view = Arc::clone(&view);
     let polled_shared = Arc::clone(&shared);
     let polled_settings = Arc::clone(&settings);
-    let mut editor = MorfEditor::new(params, ui, SIZE, move |ui, bridge| {
+    // `build` sets the theme and font every frame.
+    let new_ui = || Ui::new(PIXEL_THEME);
+    let mut editor = MorfEditor::new_lazy(params, SIZE, new_ui, move |ui, bridge| {
         let _reporter = &reporter;
         build(
             ui,
             bridge,
             &shared,
             &settings.standard_ui,
-            &fonts,
+            fonts.get_or_insert_with(load_fonts),
             &mut view.lock().unwrap(),
         )
     })
@@ -956,7 +962,8 @@ fn meters(
     let now = Instant::now();
     let dt = now.duration_since(view.last).as_secs_f32().min(0.1);
     view.last = now;
-    let takes = [Peak::InL, Peak::InR, Peak::OutL, Peak::OutR].map(|p| shared.take_peak(p));
+    shared.peaks.take_into(&mut view.peaks);
+    let takes = std::mem::take(&mut view.peaks);
     for (rail, peak) in view.rails.iter_mut().zip(takes) {
         rail.feed(peak, now, dt);
     }
@@ -1315,6 +1322,7 @@ fn rail(r: Rail, muted: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use relay_core::Peak;
 
     #[test]
     fn settled_editor_wakes_once_for_link_and_style_changes() {
@@ -1348,9 +1356,10 @@ mod tests {
         let shared = Shared::new();
         let mut view = View::default();
         view.changed(&shared, false);
-        shared.note_peak(Peak::InL, 1.0);
+        shared.peaks.push([1.0, 0.0, 0.0, 0.0]);
         assert!(view.changed(&shared, false));
-        let peak = shared.take_peak(Peak::InL);
+        assert!(view.changed(&shared, false));
+        let peak = std::mem::take(&mut view.peaks)[Peak::InL as usize];
         assert_eq!(peak, 1.0);
         let now = view.last;
         view.rails[0].feed(peak, now, 0.0);
@@ -1441,6 +1450,7 @@ mod tests {
 mod snapshot {
     use super::*;
     use moose_params::Params;
+    use relay_core::Peak;
 
     fn render(mode: f64, net: Net, name: &str, about: bool) -> Vec<[f64; 4]> {
         let params = Arc::new(RelayParams::new());
@@ -1522,7 +1532,8 @@ mod snapshot {
             Arc::new(host),
             Arc::clone(&settings),
         ));
-        let (mut ui, fonts) = new_ui();
+        let (mut ui, fonts) = (Ui::new(PIXEL_THEME), load_fonts());
+        let mut peaks = [0.0; 4];
         for (p, v) in [
             (Peak::InL, 0.7),
             (Peak::InR, 0.5),
@@ -1533,8 +1544,9 @@ mod snapshot {
             if mode == 1.0 && matches!(p, Peak::InL | Peak::InR) {
                 continue;
             }
-            shared.note_peak(p, v);
+            peaks[p as usize] = v;
         }
+        shared.peaks.push(peaks);
         let mut view = View {
             about,
             mic_panel: name.starts_with("mics") || name.starts_with("compact-mics"),
@@ -1788,7 +1800,7 @@ mod snapshot {
                 gain_db: 0.0,
                 muted: false,
             }));
-        let (mut ui, fonts) = new_ui();
+        let (mut ui, fonts) = (Ui::new(PIXEL_THEME), load_fonts());
         let mut view = View::default();
         let size = morf::layout::Size::new(250.0, 100.0);
         let mut draw = |input| {

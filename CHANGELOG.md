@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.3 (2026-12-01)
+
+<!-- KURV changelog categories: feat: | fix: | improvement: | optimization: -->
+- optimization: The editor builds its UI and parses its fonts when first opened, not when the host creates the plugin. Meters read block peaks through the shared moose audio tap.
+
 ## 0.5.2
 
 - The browser listener reports unavailable WebRTC, connection failures and audio playback problems with steps to retry.

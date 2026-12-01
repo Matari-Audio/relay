@@ -1,8 +1,8 @@
 //! RELAY core: the state the plugin, editor and network thread share, the
 //! LAN wire format, the network thread ([`Link`]) and the playout buffer.
 //!
-//! Threads: the host audio thread only touches the two `rtrb` rings and
-//! atomics. Sockets, strings and allocation live on the network thread.
+//! Threads: the host audio thread only touches the two `rtrb` rings, the
+//! peak tap and atomics. Sockets, strings and allocation live on the network thread.
 
 mod mdns;
 mod net;
@@ -104,13 +104,41 @@ impl Net {
 }
 
 /// The editor's meters: input (what is shared or played) and output
-/// (what the plugin plays out).
+/// (what the plugin plays out). Indexes a [`Peaks`] frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Peak {
     InL = 0,
     InR = 1,
     OutL = 2,
     OutR = 3,
+}
+
+/// One block's peaks per frame, indexed by [`Peak`]. Wait-free for the
+/// audio thread; when the editor falls 1024 blocks behind, newer blocks drop.
+pub struct Peaks(moose_core::AudioTap<[f32; 4]>);
+
+impl Default for Peaks {
+    fn default() -> Self {
+        Self(moose_core::AudioTap::new(1024, 1))
+    }
+}
+
+impl Peaks {
+    /// Audio thread: one block's peaks.
+    pub fn push(&self, peaks: [f32; 4]) {
+        self.0.push_frames(&[peaks]);
+    }
+
+    /// Editor: raise `held` to every block's peaks since the last call.
+    pub fn take_into(&self, held: &mut [f32; 4]) {
+        self.0.drain_with(|blocks| {
+            for block in blocks {
+                for (h, p) in held.iter_mut().zip(block) {
+                    *h = h.max(*p);
+                }
+            }
+        });
+    }
 }
 
 /// Everything the plugin, the editor and the network thread share.
@@ -153,9 +181,8 @@ pub struct Shared {
     pub net: AtomicU8,
     /// Join: frames the playout buffer holds, written by the audio thread.
     pub latency: AtomicU32,
-    /// Peaks since the editor last looked, as `f32` bits, indexed by
-    /// [`Peak`]. The audio thread raises them, the editor takes them.
-    pub peaks: [AtomicU32; 4],
+    /// Block peaks: the audio thread pushes, the editor takes.
+    pub peaks: Peaks,
     stop: AtomicBool,
 }
 
@@ -183,16 +210,6 @@ impl Shared {
 
     pub fn net(&self) -> Net {
         Net::from_u8(self.net.load(Relaxed))
-    }
-
-    /// Raise a peak meter. Non-negative floats order like their bits.
-    pub fn note_peak(&self, which: Peak, value: f32) {
-        self.peaks[which as usize].fetch_max(value.abs().to_bits(), Relaxed);
-    }
-
-    /// The highest value since the last call, and reset.
-    pub fn take_peak(&self, which: Peak) -> f32 {
-        f32::from_bits(self.peaks[which as usize].swap(0, Relaxed))
     }
 
     pub fn set_net(&self, net: Net) {
