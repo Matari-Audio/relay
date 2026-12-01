@@ -614,7 +614,7 @@ fn microphones(ui: &mut Ui, v: &mut Relay) -> El {
             gain = GAIN.0 + (1.0 - p.y / extent).clamp(0.0, 1.0) * span;
         }
         gain = (gain - ui.drag_delta_px(id.as_str()).y / extent * span).clamp(GAIN.0, GAIN.1);
-        if ui.double_clicked(id.as_str()) {
+        if ui.double_click(id.as_str()) {
             gain = 0.0;
         }
         t.gain_db = gain;
