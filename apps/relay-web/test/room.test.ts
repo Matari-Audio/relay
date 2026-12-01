@@ -238,3 +238,21 @@ it("elects one coordinator for simultaneous automatic room connections, even wit
   const replacement = await open(`/${r}/host?key=${KEY}&auto=1`);
   expect(await replacement.next()).toMatchObject({ t: "ice", role: "host" });
 });
+
+it("forwards a browser's per-source mix request and the host's validated slot map", async () => {
+  const r = room();
+  const h = await open(`/${r}/host?key=${KEY}`);
+  await h.next();
+  const p = await open(`/${r}/peer`);
+  await p.next();
+  p.send({ t: "hello", kind: "web", auth: AUTH, mix: "sources" });
+  const hello = await h.next();
+  expect(hello).toMatchObject({ t: "hello", kind: "web", mix: "sources" });
+  // Not admitted yet: the slot map is dropped.
+  h.send({ t: "sources", to: hello.id, slots: [{ slot: 1, peer: 0 }] });
+  h.send({ t: "offer", to: hello.id, sdp: "offer" });
+  expect(await p.next()).toMatchObject({ t: "offer" });
+  h.send({ t: "sources", to: hello.id, slots: [{ slot: 9, peer: 0 }] });
+  h.send({ t: "sources", to: hello.id, slots: [{ slot: 1, peer: 0, extra: "x" }, { slot: 2, peer: 3 }] });
+  expect(await p.next()).toEqual({ t: "sources", slots: [{ slot: 1, peer: 0 }, { slot: 2, peer: 3 }] });
+});
