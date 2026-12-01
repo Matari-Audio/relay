@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use moose::prelude::*;
 use moose_core::custom_state::{PersistField, StateCursor};
-use relay_core::{Link, Peak, Playout, Role, Shared};
+use relay_core::{Link, Playout, Role, Shared};
 
 pub(crate) use RelayParamsParamId as P;
 
@@ -291,8 +291,7 @@ impl Plugin for Relay {
             }
         }
         let shared = &state.shared;
-        shared.note_peak(Peak::InL, peak(l));
-        shared.note_peak(Peak::InR, peak(r));
+        let input = [peak(l), peak(r)];
         let dry = f32::from(role == Role::Off || params.passthrough.value());
         for ch in 0..outs {
             ramp(&mut buffer.output(ch)[..n], state.dry, dry);
@@ -311,8 +310,9 @@ impl Plugin for Relay {
             *rail = peak(o);
         }
         // A mono output shows on both rails.
-        shared.note_peak(Peak::OutL, out[0]);
-        shared.note_peak(Peak::OutR, out[outs.saturating_sub(1)]);
+        shared
+            .peaks
+            .push([input[0], input[1], out[0], out[outs.saturating_sub(1)]]);
         state.gain = gain;
         state.dry = dry;
         ProcessStatus::Normal

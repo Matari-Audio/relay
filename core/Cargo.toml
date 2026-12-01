@@ -1,12 +1,13 @@
 [package]
 name = "relay-core"
-version = "0.5.2"
+version = "0.5.3"
 edition.workspace = true
 license.workspace = true
 publish = false
 description = "RELAY link: LAN PCM over UDP and a block-based playout buffer"
 
 [dependencies]
+moose-core = { git = "https://github.com/Matari-Audio/moose" }
 rtrb = "0.4"
 rubato = { version = "5", default-features = false }
 sha2 = "0.10"
