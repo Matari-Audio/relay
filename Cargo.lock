@@ -1511,7 +1511,6 @@ version = "2.0.0"
 dependencies = [
  "morf-core",
  "morf-gpu",
- "morf-text",
 ]
 
 [[package]]
