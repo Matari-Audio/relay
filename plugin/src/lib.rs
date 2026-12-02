@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use moose::prelude::*;
 use moose_core::custom_state::{PersistField, StateCursor};
-use moose_morf::{ParamIndex, TypedBridge};
+use moose_morf::TypedBridge;
 use relay_core::{Link, Playout, Role, Shared};
 
 pub(crate) use RelayParamsParamId as P;
@@ -27,22 +27,6 @@ const ALL_PARAMS: [P; 7] = [
     P::MuteOutput,
     P::Passthrough,
 ];
-
-impl ParamIndex for P {
-    const COUNT: usize = 7;
-
-    fn index(self) -> usize {
-        match self {
-            Self::Mode => 0,
-            Self::Output => 1,
-            Self::Input => 2,
-            Self::Quality => 3,
-            Self::MuteInput => 4,
-            Self::MuteOutput => 5,
-            Self::Passthrough => 6,
-        }
-    }
-}
 
 #[derive(ParamEnum, Debug)]
 pub enum Mode {

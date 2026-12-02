@@ -30,6 +30,11 @@ moose-au = { git = "https://github.com/Matari-Audio/moose", optional = true }
 clap-sys = { version = "0.5", optional = true }
 morf = { git = "https://github.com/Matari-Audio/morf-next" }
 moose-morf = { git = "https://github.com/Matari-Audio/morf-next", features = ["vulkan-ffi"] }
+morf-kit = { git = "https://github.com/Matari-Audio/morf-kits", features = ["moose"] }
+morf-kit-controls = { git = "https://github.com/Matari-Audio/morf-kits" }
+morf-kit-data = { git = "https://github.com/Matari-Audio/morf-kits" }
+morf-kit-entry = { git = "https://github.com/Matari-Audio/morf-kits" }
+relay-design = { path = "../crates/relay-design" }
 
 [dev-dependencies]
 moose-test = { git = "https://github.com/Matari-Audio/moose" }

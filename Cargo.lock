@@ -1519,6 +1519,38 @@ name = "morf-interact"
 version = "2.0.0"
 
 [[package]]
+name = "morf-kit"
+version = "2.0.0"
+dependencies = [
+ "moose-morf",
+ "morf",
+]
+
+[[package]]
+name = "morf-kit-controls"
+version = "2.0.0"
+dependencies = [
+ "morf",
+ "morf-kit",
+]
+
+[[package]]
+name = "morf-kit-data"
+version = "2.0.0"
+dependencies = [
+ "morf",
+ "morf-kit",
+]
+
+[[package]]
+name = "morf-kit-entry"
+version = "2.0.0"
+dependencies = [
+ "morf",
+ "morf-kit",
+]
+
+[[package]]
 name = "morf-layout"
 version = "2.0.0"
 dependencies = [
@@ -2052,6 +2084,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "relay-design"
+version = "0.5.3"
+dependencies = [
+ "morf",
+ "morf-kit",
+ "morf-kit-data",
+]
+
+[[package]]
 name = "relay-plugin"
 version = "0.5.3"
 dependencies = [
@@ -2065,7 +2106,12 @@ dependencies = [
  "moose-test",
  "moose-vst3",
  "morf",
+ "morf-kit",
+ "morf-kit-controls",
+ "morf-kit-data",
+ "morf-kit-entry",
  "relay-core",
+ "relay-design",
 ]
 
 [[package]]

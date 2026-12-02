@@ -1,0 +1,16 @@
+[package]
+name = "relay-design"
+version = "0.5.3"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "RELAY's design system: Signal tokens, fonts and the brand mark, composed from the MORF 2 kits"
+
+[dependencies]
+morf = { git = "https://github.com/Matari-Audio/morf-next" }
+morf-kit = { git = "https://github.com/Matari-Audio/morf-kits" }
+morf-kit-data = { git = "https://github.com/Matari-Audio/morf-kits" }
+
+[package.metadata.morf-kit]
+# The editor composes kit components and this crate only (tools/check-design-system.py).
+editors = ["../../plugin/src/ui.rs"]
