@@ -1480,7 +1480,6 @@ dependencies = [
  "morf-theme",
  "morf-weld",
  "morf-widgets",
- "png",
 ]
 
 [[package]]
@@ -1494,6 +1493,9 @@ version = "2.0.0"
 [[package]]
 name = "morf-geometry"
 version = "2.0.0"
+dependencies = [
+ "png",
+]
 
 [[package]]
 name = "morf-gpu"
@@ -1505,11 +1507,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "morf-hal-core"
+version = "2.0.0"
+dependencies = [
+ "morf-core",
+ "morf-gpu",
+]
+
+[[package]]
+name = "morf-hal-d3d12"
+version = "2.0.0"
+dependencies = [
+ "morf-core",
+ "morf-gpu",
+ "morf-hal-core",
+]
+
+[[package]]
+name = "morf-hal-metal"
+version = "2.0.0"
+dependencies = [
+ "morf-core",
+ "morf-gpu",
+ "morf-hal-core",
+]
+
+[[package]]
 name = "morf-hal-native"
 version = "2.0.0"
 dependencies = [
  "morf-core",
  "morf-gpu",
+ "morf-hal-core",
+ "morf-hal-d3d12",
+ "morf-hal-metal",
 ]
 
 [[package]]
