@@ -146,6 +146,7 @@ impl Design {
             head: semibold,
             brand: bold,
             icons: icons.clone(),
+            music: None,
         };
         let pixel = Faces {
             body: departure.clone(),
@@ -153,6 +154,7 @@ impl Design {
             head: silkscreen.clone(),
             brand: silkscreen,
             icons,
+            music: None,
         };
         Self {
             standard: look(standard, false),
@@ -174,7 +176,7 @@ pub const MARK_VIEW: f32 = 18.0;
 /// ripple out of the dot on a damped spring, one after the other.
 #[must_use]
 pub fn mark_shapes(time: f32, live: bool) -> Vec<Shape> {
-    let tone = if live { Tone::Accent } else { Tone::Ink };
+    let ink = if live { Tone::Accent } else { Tone::Ink }.into();
     let kick = |delay: f32| {
         let s = (time % 1.8 - delay).max(0.0);
         if live {
@@ -186,7 +188,7 @@ pub fn mark_shapes(time: f32, live: bool) -> Vec<Shape> {
     let mut shapes = vec![Shape::Dot {
         at: (4.3, 9.0),
         r: 1.7 * (1.0 + 0.3 * kick(0.0)),
-        tone,
+        ink,
         alpha: 1.0,
     }];
     for (i, x) in [7.6_f32, 11.9].into_iter().enumerate() {
@@ -196,7 +198,7 @@ pub fn mark_shapes(time: f32, live: bool) -> Vec<Shape> {
             pts: vec![(x, 4.6), (x + 2.5, 9.0), (x, 13.4)],
             width: 2.3,
             closed: false,
-            tone,
+            ink,
             alpha: 1.0 - 0.35 * k.abs(),
         });
     }

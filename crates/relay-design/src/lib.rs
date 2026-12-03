@@ -18,8 +18,8 @@ pub fn mark(t: &Tokens, time: f32, live: bool, pixel: bool) -> El {
     art(
         t,
         tokens::mark_shapes(time, live),
-        tokens::MARK_VIEW,
-        t.size.line,
+        (tokens::MARK_VIEW, tokens::MARK_VIEW),
+        (t.size.line, t.size.line),
         pixel,
     )
 }
