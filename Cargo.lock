@@ -1592,7 +1592,13 @@ name = "morf-os"
 version = "2.0.0"
 dependencies = [
  "matari-audio-drag-and-drop",
+ "objc2",
  "raw-window-handle",
+ "rustix",
+ "wayland-client",
+ "wayland-protocols",
+ "windows-sys 0.61.2",
+ "xkbcommon-dl",
 ]
 
 [[package]]
@@ -3290,6 +3296,19 @@ name = "xcursor"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
+
+[[package]]
+name = "xkbcommon-dl"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d039de8032a9a8856a6be89cea3e5d12fdd82306ab7c94d74e6deab2460651c5"
+dependencies = [
+ "bitflags",
+ "dlib",
+ "log",
+ "once_cell",
+ "xkeysym",
+]
 
 [[package]]
 name = "xkeysym"
