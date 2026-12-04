@@ -110,20 +110,22 @@ impl Design {
                 }
             };
             let corner = if pixel { 1.0 } else { 4.0 };
+            let radius = Radii {
+                control: corner,
+                panel: corner,
+                pill: corner,
+            };
+            let stroke = Strokes {
+                hairline: 1.0,
+                regular: 1.5,
+                bold: 2.3,
+            };
             Tokens {
                 color: palette(),
                 text,
                 space: Space::on(8.0),
-                radius: Radii {
-                    control: corner,
-                    panel: corner,
-                    pill: corner,
-                },
-                stroke: Strokes {
-                    hairline: 1.0,
-                    regular: 1.5,
-                    bold: 2.3,
-                },
+                radius,
+                stroke,
                 motion: Motion {
                     hover_s: 0.12,
                     ease: morf::motion::Ease::OutCubic,
@@ -138,6 +140,7 @@ impl Design {
                     icon: 12.0,
                 },
                 fonts,
+                chrome: morf_kit::Chrome::for_family(morf_kit::Family::Smooth, radius, stroke),
             }
         };
         let standard = Faces {
