@@ -1473,6 +1473,7 @@ dependencies = [
  "morf-font",
  "morf-geometry",
  "morf-gpu",
+ "morf-hal-core",
  "morf-interact",
  "morf-layout",
  "morf-os",
