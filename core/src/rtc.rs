@@ -39,7 +39,9 @@ const GATE_AFTER: u32 = 30;
 /// Below this a sample counts as silent: -80 dBFS.
 const SILENT: f32 = 1e-4;
 const PT: Pt = Pt::new_with_value(111);
-const STUN: &str = "stun.cloudflare.com:3478";
+const STUN_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
+/// Keep NAT external port mappings alive before consumer/CGNAT 30-60 s UDP pinholes expire.
+const STUN_REFRESH: Duration = Duration::from_secs(25);
 const RECONNECT_AFTER: Duration = Duration::from_secs(5);
 
 /// `bwe`: estimate the path to the peer, so the host can size its bitrate.
@@ -88,6 +90,8 @@ struct Ice {
     /// The primary IPv4 socket used for router port mapping.
     primary: Option<SocketAddr>,
     srflx: Vec<(SocketAddr, SocketAddr)>,
+    stun_dests: Arc<Mutex<Vec<SocketAddr>>>,
+    last_stun: Instant,
     announced_mapping: Option<SocketAddr>,
     discoveries: Vec<Candidate>,
     mapping: Arc<Mutex<Option<Mapping>>>,
@@ -108,22 +112,32 @@ impl Ice {
             .iter()
             .find(|s| s.local_addr().ok().map(|a| a.ip()) == lan);
         let primary_addr = primary.and_then(|s| s.local_addr().ok());
-        let probes: Vec<_> = socks.iter().filter_map(|s| s.try_clone().ok()).collect();
+        let stun_dests = Arc::new(Mutex::new(Vec::new()));
+        let dests_slot = Arc::clone(&stun_dests);
+        let probes: Vec<_> = socks
+            .iter()
+            .filter(|s| s.local_addr().is_ok_and(|a| !a.ip().is_loopback()))
+            .filter_map(|s| s.try_clone().ok())
+            .collect();
         let _ = thread::Builder::new()
             .name("relay-stun".into())
             .spawn(move || {
-                let destinations: Vec<_> = STUN
-                    .to_socket_addrs()
-                    .map(Iterator::collect)
-                    .unwrap_or_default();
+                let resolved: Vec<Vec<SocketAddr>> = STUN_SERVERS
+                    .iter()
+                    .filter_map(|host| host.to_socket_addrs().ok().map(Iterator::collect))
+                    .collect();
+                let destinations = select_stun_targets(&resolved);
+                *dests_slot.lock().unwrap_or_else(|e| e.into_inner()) = destinations.clone();
                 let req = stun_request(txid);
                 for _ in 0..3 {
                     for sock in &probes {
-                        if let Ok(local) = sock.local_addr()
-                            && let Some(to) =
-                                destinations.iter().find(|a| a.is_ipv4() == local.is_ipv4())
-                        {
-                            let _ = sock.send_to(&req, to);
+                        if let Ok(local) = sock.local_addr() {
+                            for to in destinations
+                                .iter()
+                                .filter(|a| a.is_ipv4() == local.is_ipv4())
+                            {
+                                let _ = sock.send_to(&req, to);
+                            }
                         }
                     }
                     thread::sleep(Duration::from_millis(500));
@@ -145,6 +159,8 @@ impl Ice {
             txid,
             primary: primary_addr,
             srflx: Vec::new(),
+            stun_dests,
+            last_stun: Instant::now(),
             announced_mapping: None,
             discoveries: Vec::new(),
             mapping,
@@ -193,6 +209,26 @@ impl Ice {
     /// The next datagram for str0m: `(destination, source, len)`, bytes in
     /// `self.buf`. Our own STUN answers are consumed here.
     fn recv(&mut self) -> Option<(SocketAddr, SocketAddr, usize)> {
+        if self.last_stun.elapsed() >= STUN_REFRESH {
+            self.last_stun = Instant::now();
+            let dests = self
+                .stun_dests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if !dests.is_empty() {
+                let req = stun_request(self.txid);
+                for sock in &self.socks {
+                    if let Ok(local) = sock.local_addr()
+                        && !local.ip().is_loopback()
+                    {
+                        for to in dests.iter().filter(|a| a.is_ipv4() == local.is_ipv4()) {
+                            let _ = sock.send_to(&req, to);
+                        }
+                    }
+                }
+            }
+        }
         for sock in &self.socks {
             while let Ok((n, from)) = sock.recv_from(&mut self.buf) {
                 let local = sock.local_addr().ok()?;
@@ -220,6 +256,25 @@ impl Ice {
             let _ = s.send_to(&t.contents, t.destination);
         }
     }
+}
+
+/// Picks at most one IPv4 and at most one IPv6 address per STUN server so
+/// dual-record anycast servers (e.g. Cloudflare) never starve the fallback server.
+fn select_stun_targets(servers: &[Vec<SocketAddr>]) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for addrs in servers {
+        if let Some(&v4) = addrs.iter().find(|a| a.is_ipv4())
+            && !out.contains(&v4)
+        {
+            out.push(v4);
+        }
+        if let Some(&v6) = addrs.iter().find(|a| a.is_ipv6())
+            && !out.contains(&v6)
+        {
+            out.push(v6);
+        }
+    }
+    out
 }
 
 fn stun_request(txid: [u8; 12]) -> Vec<u8> {
@@ -869,11 +924,15 @@ impl Host {
         self.enc.bitrate_bps = self.bitrate() as i32;
         self.web_enc.bitrate_bps = self.enc.bitrate_bps;
         let has_web = self.peers.iter().any(|p| p.live && p.web);
+        let has_plugin = self.peers.iter().any(|p| p.live && !p.web);
         while self.pcm.len() >= FRAME * CHANNELS {
-            let n = self
-                .enc
-                .encode(&self.pcm[..FRAME * CHANNELS], FRAME, &mut self.packet)
-                .unwrap_or(0);
+            let n = if has_plugin {
+                self.enc
+                    .encode(&self.pcm[..FRAME * CHANNELS], FRAME, &mut self.packet)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             self.mix.clear();
             self.mix.extend_from_slice(&self.pcm[..FRAME * CHANNELS]);
             let available = self.browser_pcm.len().min(FRAME * CHANNELS);
@@ -1551,5 +1610,18 @@ mod tests {
         host.sync_talkers(&mut talkers);
         assert_eq!(talkers.len(), 1);
         assert!(talkers[0].plugin);
+    }
+
+    #[test]
+    fn select_stun_targets_picks_one_per_server_per_family() {
+        let cf1: SocketAddr = "162.159.207.0:3478".parse().unwrap();
+        let cf2: SocketAddr = "162.159.207.1:3478".parse().unwrap();
+        let cf6: SocketAddr = "[2606:4700:7::a29f:cf00]:3478".parse().unwrap();
+        let g1: SocketAddr = "74.125.250.129:19302".parse().unwrap();
+        let g6: SocketAddr = "[2001:4860:4864:5::81]:19302".parse().unwrap();
+        let targets = select_stun_targets(&[vec![cf1, cf2, cf6], vec![g1, g6]]);
+        assert_eq!(targets, vec![cf1, cf6, g1, g6]);
+        let v4: Vec<_> = targets.into_iter().filter(|a| a.is_ipv4()).collect();
+        assert_eq!(v4, vec![cf1, g1]);
     }
 }

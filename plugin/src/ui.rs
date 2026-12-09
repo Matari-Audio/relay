@@ -18,19 +18,19 @@ use moose_morf::kit::open_url;
 use moose_morf::{Params, PluginEditor};
 use morf::prelude::{Align, El, Justify, Len, Size, Ui, col, row, spacer};
 use morf_kit::{
-    Bind, Face, Ranged, Tokens, Tone, Type, activated, dot, ink_text, label, panel, vertical_label,
+    Bind, Face, Ranged, Tokens, Tone, Type, activated, dot, flip, ink_text, label, panel,
+    vertical_label,
 };
-use morf_kit_controls::{
-    FaderStyle, ToggleStyle, Variant, button, fader, icon_button, segmented, stepped, toggle,
-};
+use morf_kit_controls::{FaderStyle, Variant, button, fader, icon_button, segmented, stepped};
 use morf_kit_data::{Ballistics, db_scale, meter, peak_readout, stereo, stereo_w};
 use morf_kit_entry::{EntryOpts, entry, field};
 use relay_core::{Net, Peak, Shared};
 use relay_design::Design;
 use relay_design::icon::{
-    CHECK, COPY, DICE, EYE, EYE_OFF, HASH, LINK, LOCK, MIC, MIC_OFF, SPEAKER, SPEAKER_OFF, WIFI,
+    CHECK, COPY, DICE, EYE, EYE_OFF, HASH, LINK, LOCK, MIC, MIC_OFF, SPEAKER, SPEAKER_OFF, THRU,
+    WIFI,
 };
-pub(crate) use relay_design::{MIN_SIZE, SIZE};
+pub(crate) use relay_design::{ASPECT_RATIO, DESIGN_SIZE, MAX_SIZE, MIN_SIZE, SIZE};
 
 use crate::{P, RelayParams};
 
@@ -76,7 +76,7 @@ struct Local {
     mic_panel: bool,
     show_password: bool,
     show_address: bool,
-    copied: bool,
+    copied: Option<Instant>,
     /// The status is live: the mark ripples.
     live: bool,
     mic_scroll: usize,
@@ -162,11 +162,18 @@ impl morf::host::View for Relay {
         self.local.live
             || self.room_edit.is_some()
             || self.password_edit.is_some()
+            || self.local.copied.is_some()
             || rails.any(Ballistics::animating)
     }
 
     fn cancel(&mut self, _ui: &mut Ui) {
         self.p.cancel();
+    }
+
+    fn zoom(&self, window: Size) -> f64 {
+        let zx = f64::from(window.w) / f64::from(DESIGN_SIZE.0);
+        let zy = f64::from(window.h) / f64::from(DESIGN_SIZE.1);
+        zx.min(zy).clamp(0.5, 4.0)
     }
 
     fn min_size(&self) -> Size {
@@ -190,7 +197,7 @@ fn bare(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, secret: bool) -> 
     let opts = EntryOpts {
         secret,
         max_len: Some(FIELD_MAX_CHARS),
-        face: Face::Mono,
+        face: either(secret, Face::Body, Face::Mono),
         ty: Type::Caption,
         bare: true,
         ..EntryOpts::default()
@@ -297,15 +304,21 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     let tail = if picked == 1 {
         let slug = relay_core::slug(&v.room);
         let url = format!("https://{}/{slug}", relay_core::SITE);
+        if v.local
+            .copied
+            .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(1500))
+        {
+            v.local.copied = None;
+        }
         if activated(ui, "copy") {
             ui.set_clipboard(url.clone());
-            v.local.copied = true;
+            v.local.copied = Some(now);
         }
         let copy = icon_button(
             ui,
             t,
             "copy",
-            either(v.local.copied, CHECK, COPY),
+            either(v.local.copied.is_some(), CHECK, COPY),
             "Copy link",
         );
         let link = button(ui, t, "link", "Open the listen page")
@@ -330,11 +343,13 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
                 ink_text(t, slug, Type::Caption, Face::Body, ink),
             ])
         };
-        rows.push(field(t, LINK, link.content(text).el(), copy.el()));
+        let link_body = row([text, spacer()]).align(Align::Center).grow(1.0);
+        rows.push(field(t, LINK, link.content(link_body).el(), copy.el()));
 
         // The LAN address rides in the status line, hidden until asked.
         v.local.show_address ^= activated(ui, "lan");
-        let hide = |c: char| either(c.is_ascii_hexdigit() && !v.local.show_address, '•', c);
+        let mask = either(pixel, '•', '·');
+        let hide = |c: char| either(c.is_ascii_hexdigit() && !v.local.show_address, mask, c);
         let address: String = Shared::text(&shared.address).chars().map(hide).collect();
         let lan = button(ui, t, "lan", "LAN address")
             .icon(WIFI)
@@ -440,10 +455,12 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         .align(Align::Stretch)
         .min_w(0.0);
     let meters = meters(ui, t, v);
-    v.local.copied &= picked == 1;
+    if picked != 1 {
+        v.local.copied = None;
+    }
     row([left.basis(0.0).grow(1.0).clip(), meters])
-        .gap(t.space.l)
-        .pad(t.space.m)
+        .gap(t.space.m)
+        .pad(t.space.s)
         .align(Align::Stretch)
         .fill(t.tone(Tone::Canvas))
         .w(Len::Fill)
@@ -512,6 +529,8 @@ fn microphones(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
             thumb,
             outline: Tone::Canvas,
             marks: vec![(unity, either(muted, Tone::Dim, Tone::Warning))],
+            square: true,
+            dim_above: true,
         };
         let level = level.style(style).w(stereo_w(t)).el();
 
@@ -521,9 +540,13 @@ fn microphones(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
             (true, false) => SPEAKER,
             (true, true) => SPEAKER_OFF,
         };
-        let (tone, verb) = either(muted, (Tone::Danger, "Unmute"), (Tone::Accent, "Mute"));
+        let (variant, tone, verb) = either(
+            muted,
+            (Variant::Solid, Tone::Danger, "Unmute"),
+            (Variant::Outline, Tone::Accent, "Mute"),
+        );
         let mute = icon_button(ui, t, &mute_id, icon, format!("{verb} {name}"))
-            .variant(Variant::Soft)
+            .variant(variant)
             .tone(tone)
             .inline()
             .el();
@@ -596,10 +619,13 @@ fn meters(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
         .el();
 
     let [il, ir, ol, or] = v.rails;
+    let unity = f64::from(-GAIN.0 / (GAIN.1 - GAIN.0));
     let style = |muted: bool| FaderStyle {
         thumb: either(muted, Tone::Dim, Tone::Ink),
         outline: Tone::Canvas,
-        marks: Vec::new(),
+        marks: vec![(unity, either(muted, Tone::Dim, Tone::Hairline))],
+        square: true,
+        dim_above: true,
     };
     let input = fader(
         ui,
@@ -623,22 +649,39 @@ fn meters(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
     .el();
     let faders = row([input, db_scale(t, &MARKS, FLOOR).w(scale), output]).align(Align::Stretch);
 
-    let mute = ToggleStyle::latch(Tone::Danger);
-    let input_mute = toggle(ui, t, &mut v.p.bind(P::MuteInput))
-        .label("MUTE")
-        .style(mute)
-        .w(pair)
-        .el();
-    let thru = toggle(ui, t, &mut v.p.bind(P::Passthrough))
-        .label("THRU")
-        .style(ToggleStyle::lamp(Tone::Accent))
-        .w(scale)
-        .el();
-    let output_mute = toggle(ui, t, &mut v.p.bind(P::MuteOutput))
-        .label("MUTE")
-        .style(mute)
-        .w(pair)
-        .el();
+    let input_mute = meter_icon_toggle(
+        ui,
+        t,
+        &mut v.p.bind(P::MuteInput),
+        SPEAKER_OFF,
+        SPEAKER,
+        Tone::Danger,
+        true,
+        "Mute input",
+        pair,
+    );
+    let thru = meter_icon_toggle(
+        ui,
+        t,
+        &mut v.p.bind(P::Passthrough),
+        THRU,
+        THRU,
+        Tone::Accent,
+        false,
+        "Pass local input to output (THRU)",
+        scale,
+    );
+    let output_mute = meter_icon_toggle(
+        ui,
+        t,
+        &mut v.p.bind(P::MuteOutput),
+        SPEAKER_OFF,
+        SPEAKER,
+        Tone::Danger,
+        true,
+        "Mute output",
+        pair,
+    );
     col([
         readouts,
         faders.basis(0.0).grow(1.0),
@@ -649,6 +692,43 @@ fn meters(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
     .w(relay_design::meters_w(t))
     .h(Len::Pct(100.0))
     .id("meters")
+}
+
+/// Compact icon toggle under a meter rail: color-coded when active, dimmed when off.
+#[allow(clippy::too_many_arguments)]
+fn meter_icon_toggle(
+    ui: &mut Ui,
+    t: &Tokens,
+    v: &mut impl morf_kit::Value,
+    on_glyph: char,
+    off_glyph: char,
+    active_tone: Tone,
+    latch_fill: bool,
+    name: &str,
+    width: f32,
+) -> El {
+    let id = v.hit_id();
+    let on = flip(ui, v);
+    let glyph = either(on, on_glyph, off_glyph);
+    let (variant, tone, border) = match (on, latch_fill) {
+        (true, true) => (Variant::Solid, active_tone, active_tone),
+        (true, false) => (Variant::Outline, active_tone, Tone::Hairline),
+        (false, _) => (Variant::Outline, Tone::Dim, Tone::Hairline),
+    };
+    let el = button(ui, t, id, name)
+        .icon(glyph)
+        .variant(variant)
+        .tone(tone)
+        .inline()
+        .role("switch")
+        .el()
+        .w(width)
+        .stroke(t.tone(border), t.stroke.hairline);
+    if variant == Variant::Solid {
+        el
+    } else {
+        el.fill(t.tone(Tone::Field))
+    }
 }
 
 /// Changelog and the editor's saved appearance preference.
@@ -715,19 +795,47 @@ fn about(ui: &mut Ui, t: &Tokens, standard_ui: &RwLock<bool>, scroll: &mut usize
     .grow(1.0)
 }
 
-/// The moose editor: one editor thread per open window. The bridge and the
-/// link thread wake it.
+/// The moose editor: one editor thread per open window. MOOSE 7.1's host
+/// `set_editor_waker`, the audio meter bridge, and the link thread all wake it.
 pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
+    let initial_size = params.saved_editor_size();
+    let save_params = Arc::clone(&params);
     let (shared, bridge) = (Arc::clone(&params.link.0), params.link.2.clone());
-    let view = move |ctx| Relay::new(Arc::clone(&params), Some(ctx));
-    let editor = PluginEditor::new("RELAY", SIZE, MIN_SIZE, view).on_wake(move |wake| {
-        match &wake {
-            Some(wake) => bridge.attach_wake(wake.clone()),
-            None => bridge.cancel_active_edits(),
-        }
-        let hook = wake.map(|w| Box::new(move || w.wake()) as Box<dyn Fn() + Send + Sync>);
-        *shared.ui_wake.lock().unwrap_or_else(|e| e.into_inner()) = hook;
-    });
+    let wake_slot: Arc<std::sync::Mutex<Option<moose_morf::WakeHandle>>> = Arc::default();
+    let ctx_slot: Arc<std::sync::Mutex<Option<PluginContext>>> = Arc::default();
+    let view_wake = Arc::clone(&wake_slot);
+    let view_ctx = Arc::clone(&ctx_slot);
+    let view = move |ctx: PluginContext| {
+        let slot = Arc::clone(&view_wake);
+        ctx.set_editor_waker(Some(Arc::new(move || {
+            if let Some(w) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                w.wake();
+            }
+        })));
+        *view_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
+        Relay::new(Arc::clone(&params), Some(ctx))
+    };
+    let editor = PluginEditor::new("RELAY", initial_size, MIN_SIZE, view)
+        .max_size_limit(MAX_SIZE)
+        .with_aspect_ratio(ASPECT_RATIO.0, ASPECT_RATIO.1)
+        .on_close_size(move |(w, h)| {
+            let (w, h) = crate::fit_editor_size(w, h);
+            *save_params.editor_size.write().unwrap() = format!("{w}x{h}");
+        })
+        .on_wake(move |wake| {
+            *wake_slot.lock().unwrap_or_else(|e| e.into_inner()) = wake.clone();
+            match &wake {
+                Some(wake) => bridge.attach_wake(wake.clone()),
+                None => {
+                    bridge.cancel_active_edits();
+                    if let Some(ctx) = ctx_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        ctx.set_editor_waker(None);
+                    }
+                }
+            }
+            let hook = wake.map(|w| Box::new(move || w.wake()) as Box<dyn Fn() + Send + Sync>);
+            *shared.ui_wake.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+        });
     Box::new(editor)
 }
 
@@ -896,25 +1004,115 @@ mod tests {
         assert!(h.view.room_edit.is_none());
     }
 
-    /// Renders both styles and checks the background matches the palette.
+    /// Renders both styles via `MorfEditor` (exercising `View::zoom`) and checks the background.
     #[test]
     fn snapshot_renders() {
-        for standard in [false, true] {
+        let cases = [
+            ("pixel-14x", false, false, SIZE),
+            ("pixel-muted-14x", false, true, SIZE),
+            (
+                "pixel-2x",
+                false,
+                false,
+                (DESIGN_SIZE.0 * 2, DESIGN_SIZE.1 * 2),
+            ),
+            ("standard-14x", true, false, SIZE),
+        ];
+        for (tag, standard, muted, size) in cases {
             let p = params();
+            p.link.0.set_text(&p.link.0.room, "quiet-dusty-papaya");
+            p.link.0.set_text(&p.link.0.password, "hunter2");
+            p.link.0.hosting.store(true, Relaxed);
+            p.link.0.set_net(Net::Internet);
+            p.link.0.peers.store(2, Relaxed);
+            p.link.0.bitrate.store(312_000, Relaxed);
+            *p.link.0.address.lock().unwrap() = "192.168.1.42:17493".into();
             *p.standard_ui.write().unwrap() = standard;
-            let mut h = Harness::new(Relay::new(p, None), SIZE);
-            h.view.shared.peaks.push([0.7, 0.0, 0.0, 0.2]);
-            let px = h.frame(Input::default());
+            if muted {
+                p.set_normalized(P::MuteInput.into(), 1.0);
+                p.set_normalized(P::Passthrough.into(), 0.0);
+            }
+            p.link.0.peaks.push([0.7, 0.55, 0.35, 1.02]);
+            let mut ed = MorfEditor::open(
+                ParentWindow::Headless,
+                size.0,
+                size.1,
+                1.0,
+                "RELAY",
+                Relay::new(p, None),
+            )
+            .expect("open headless editor");
+            assert!(ed.tick(1.0 / 60.0).expect("render"));
+            let px = ed.window().headless_pixels().expect("pixels");
+            if let Ok(dir) = std::env::var("RELAY_SNAP_DIR") {
+                let path = std::path::PathBuf::from(dir).join(format!("relay-{tag}.png"));
+                moose_test::save_png(&path, px, size.0, size.1);
+            }
             assert!(
                 near(
                     &px[..4],
                     &relay_design::tokens::palette().canvas.to_srgb_rgba8(),
                     2
                 ),
-                "corner is BG: {:?}",
+                "{tag}: corner is BG: {:?}",
                 &px[..4]
             );
+            ed.close();
         }
+    }
+
+    /// Axiom: dragging the window scales the whole UI proportionally via `View::zoom`, locks
+    /// aspect ratio on the moose `Editor`, and keeps pointer hit-testing exact at zoomed HiDPI.
+    #[test]
+    fn drag_to_scale_zooms_proportionally_and_preserves_hit_testing() {
+        let p = params();
+        let ed_box = editor(Arc::clone(&p));
+        assert_eq!(ed_box.aspect_ratio(), Some(ASPECT_RATIO));
+        assert_eq!(ed_box.min_size(), MIN_SIZE);
+        assert_eq!(ed_box.max_size(), MAX_SIZE);
+
+        let view = Relay::new(Arc::clone(&p), None);
+        assert!((view.zoom(Size::new(440.0, 156.0)) - 1.0).abs() < 1e-6);
+        assert!((view.zoom(Size::new(880.0, 312.0)) - 2.0).abs() < 1e-6);
+        assert!((view.zoom(Size::new(1760.0, 624.0)) - 4.0).abs() < 1e-6);
+        // Off-aspect host window picks the limiting axis so nothing clips.
+        assert!((view.zoom(Size::new(1100.0, 312.0)) - 2.0).abs() < 1e-6);
+
+        let mut ed = MorfEditor::open(ParentWindow::Headless, SIZE.0, SIZE.1, 1.0, "RELAY", view)
+            .expect("open");
+        assert!(ed.tick(1.0 / 60.0).expect("init"));
+        ed.resize(880, 312, 1.5);
+        assert!(ed.tick(1.0 / 60.0).expect("render at 2x zoom"));
+        assert!((ed.driver().zoom() - 2.0).abs() < 1e-3);
+
+        // Click the MuteInput and Passthrough icon toggles at their zoomed physical coordinates
+        // (layout * zoom * dpi) and verify both emit full host Begin/Set/End gestures.
+        let scale = (ed.driver().zoom() * 1.5) as f32;
+        let mods = moose_morf::NativeMods::default();
+        for (param, want_val) in [(P::MuteInput, 1.0_f32), (P::Passthrough, 0.0_f32)] {
+            let r = ed.driver().ui().rect(param.id()).expect("toggle laid out");
+            let (px, py) = ((r.x + r.w / 2.0) * scale, (r.y + r.h / 2.0) * scale);
+            ed.window_mut()
+                .push_event(moose_morf::NativeEvent::PointerMove(px, py, mods));
+            ed.window_mut()
+                .push_event(moose_morf::NativeEvent::PointerDown(1, px, py, mods));
+            assert!(ed.tick(1.0 / 60.0).expect("down tick"));
+            ed.window_mut()
+                .push_event(moose_morf::NativeEvent::PointerUp(1, px, py, mods));
+            assert!(ed.tick(1.0 / 60.0).expect("up tick"));
+            let mut edits = Vec::new();
+            ed.driver().view().bridge().drain_edits(&mut edits);
+            assert_eq!(
+                edits,
+                vec![
+                    moose_morf::ParamEdit::Begin(param),
+                    moose_morf::ParamEdit::Set(param, want_val),
+                    moose_morf::ParamEdit::End(param),
+                ],
+                "clicking zoomed {param:?} toggle at ({px}, {py}) must emit host edit gesture"
+            );
+        }
+        ed.close();
     }
 
     /// End-to-end headless + live Vulkan `MorfEditor` for RELAY at 1x and

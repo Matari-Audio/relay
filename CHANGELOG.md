@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0 (2026-12-09)
+
+<!-- KURV changelog categories: feat: | fix: | improvement: | optimization: -->
+- feat: Migrated the plugin editor to MORF 2 (native GPU presentation, 0 Hz idle event loop, HiDPI rendering) with locked 110:39 drag-to-scale from 440×156 up to 1760×624 (4×) and saved window size across reopens.
+- feat: Restored RELAY's classic Signal Pixel look across both the plugin and browser listen page, adopting non-rounded Material Symbols Outlined icons, square fader handles, dimmed/desaturated meter headroom above the handle, color-coded mute/thru controls, and dim-on-mute.
+- fix: Dual STUN probing (UDP/3478 and UDP/19302) with 25 s NAT pinhole refresh, half-open WebSocket timeout detection on native and browser, UPnP port-mapping fallback when gateway lookup fails, aligned 16-peer room cap, and accurate Relayed route detection.
+- improvement: Added 0 dB unity marks on IN/OUT faders, auto-resetting copy confirmation, visible password/LAN masking in Standard mode, and a smoother 30 ms browser jitter-buffer floor.
+- optimization: Eliminated Durable Object SQLite storage writes and non-hibernated refusal sockets on the signaling worker, and skipped unused plugin Opus encoding during browser-only sessions.
+
 ## 0.5.3 (2026-12-01)
 
 <!-- KURV changelog categories: feat: | fix: | improvement: | optimization: -->

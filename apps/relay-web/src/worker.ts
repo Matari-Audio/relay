@@ -11,15 +11,18 @@ export interface Env {
   EXTRA_ICE?: string;
 }
 
-const MAX_PEERS = 32;
+const MAX_PEERS = 16;
 const MAX_BYTES = 16 * 1024;
 const MAX_PER_SECOND = 20;
 const STUN: RTCIceServer = { urls: "stun:stun.cloudflare.com:3478" };
 
 type Msg = Record<string, unknown>;
 type RTCIceServer = { urls: string | string[]; username?: string; credential?: string };
+// Host keyHash lives in the Hibernation attachment (0 SQLite writes/storage).
 // A peer is `in` once the host has sent it an offer; `kind` comes from its hello.
-type Tag = { role: "host" } | { role: "peer"; id: number; kind?: string; name?: string; in?: boolean };
+type Tag =
+  | { role: "host"; keyHash: string }
+  | { role: "peer"; id: number; kind?: string; name?: string; in?: boolean };
 
 const cleanName = (value: unknown) => typeof value === "string"
   ? value.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 24) : "";
@@ -37,34 +40,38 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
-// TURN credentials live 24 h; one mint per isolate per hour is plenty.
+// Short-lived (10 min) TURN credentials; coalesce concurrent mints per isolate.
 let turn: { at: number; servers: RTCIceServer[] } | undefined;
+let turnInFlight: Promise<void> | undefined;
 
 export async function iceServers(env: Env): Promise<RTCIceServer[]> {
   // Relay access is opt-in, even if secrets, extra servers or cached credentials exist.
   if (env.TURN_ENABLED !== "true") return [STUN];
   let servers = [STUN];
   if (env.TURN_KEY_ID && env.TURN_KEY_TOKEN) {
-    if (!turn || Date.now() - turn.at > 3600_000) {
-      const r = await fetch(
-        `https://rtc.live.cloudflare.com/v1/turn/keys/${env.TURN_KEY_ID}/credentials/generate-ice-servers`,
-        {
-          method: "POST",
-          headers: { Authorization: `Bearer ${env.TURN_KEY_TOKEN}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ ttl: 86400 }),
-        },
-      ).catch(() => undefined);
-      if (r?.ok) {
-        const { iceServers } = (await r.json()) as { iceServers: RTCIceServer[] };
-        // Browsers refuse port 53, and trying it only costs gathering time.
-        const no53 = (u: string) => !/:53(\?|$)/.test(u);
-        turn = {
-          at: Date.now(),
-          servers: iceServers.map((s) => ({ ...s, urls: [s.urls].flat().filter(no53) })),
-        };
-      } else {
-        console.warn("TURN mint failed", r?.status, await r?.text());
-      }
+    if (!turn || Date.now() - turn.at > 300_000) {
+      turnInFlight ??= (async () => {
+        const r = await fetch(
+          `https://rtc.live.cloudflare.com/v1/turn/keys/${env.TURN_KEY_ID}/credentials/generate-ice-servers`,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${env.TURN_KEY_TOKEN}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ ttl: 600 }),
+          },
+        ).catch(() => undefined);
+        if (r?.ok) {
+          const { iceServers } = (await r.json()) as { iceServers: RTCIceServer[] };
+          // Browsers refuse port 53, and trying it only costs gathering time.
+          const no53 = (u: string) => !/:53(\?|$)/.test(u);
+          turn = {
+            at: Date.now(),
+            servers: iceServers.map((s) => ({ ...s, urls: [s.urls].flat().filter(no53) })),
+          };
+        } else {
+          console.warn("TURN mint failed", r?.status, await r?.text());
+        }
+      })().finally(() => { turnInFlight = undefined; });
+      await turnInFlight;
     }
     if (turn) servers = turn.servers;
   }
@@ -91,16 +98,16 @@ const send = (ws: WebSocket | undefined, msg: Msg) => {
   }
 };
 
-// Refuse on an accepted-but-not-hibernated socket, so the client reads the code.
-function refuse(code: string): Response {
-  const [client, server] = Object.values(new WebSocketPair());
-  server.accept();
-  send(server, { t: "error", code });
-  server.close(4000, code);
-  return new Response(null, { status: 101, webSocket: client });
-}
-
 export class Room extends DurableObject<Env> {
+  // Refuse via Hibernation API so the Durable Object is never disqualified from hibernating.
+  private refuse(code: string): Response {
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server, ["refused"]);
+    send(server, { t: "error", code });
+    server.close(4000, code);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
   // Per-socket rate window. Lost on hibernation, which only happens when idle.
   #rate = new WeakMap<WebSocket, { second: number; count: number }>();
 
@@ -134,14 +141,19 @@ export class Room extends DurableObject<Env> {
       if (!/^[0-9a-fA-F]{16,128}$/.test(key)) return new Response("bad key", { status: 400 });
       const hash = await sha256(key.toLowerCase());
       const current = this.host();
-      if (current && (await this.ctx.storage.get("key")) !== hash) return refuse("taken");
-      await this.ctx.storage.put("key", hash);
+      const currentTag = current?.deserializeAttachment() as Tag | null;
+      if (current && currentTag?.role === "host" && currentTag.keyHash !== hash) {
+        return this.refuse("taken");
+      }
       current?.close(4001, "replaced");
       tags = ["host"];
-      tag = { role: "host" };
+      tag = { role: "host", keyHash: hash };
     } else {
-      if (this.peers().length >= MAX_PEERS) return refuse("full");
-      const id = crypto.getRandomValues(new Uint32Array(1))[0];
+      if (this.peers().length >= MAX_PEERS) return this.refuse("full");
+      let id = 0;
+      do {
+        id = crypto.getRandomValues(new Uint32Array(1))[0];
+      } while (id === 0 || this.ctx.getWebSockets(`id:${id}`).length > 0);
       tags = ["peer", `id:${id}`];
       tag = { role: "peer", id };
     }
@@ -157,12 +169,13 @@ export class Room extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer) {
-    const tag = ws.deserializeAttachment() as Tag;
+    const tag = ws.deserializeAttachment() as Tag | null;
+    if (!tag) return;
     const second = Math.floor(Date.now() / 1000);
     const rate = this.#rate.get(ws);
     if (rate?.second === second) {
-      // A host negotiates with many peers at once; peer limits stay unchanged.
-      if (++rate.count > (tag.role === "host" ? MAX_PER_SECOND * 4 : MAX_PER_SECOND)) return ws.close(1008, "rate");
+      // A host negotiates with up to 16 peers + trickle bursts at once; peer limits stay tight.
+      if (++rate.count > (tag.role === "host" ? MAX_PER_SECOND * 12 : MAX_PER_SECOND)) return ws.close(1008, "rate");
     } else this.#rate.set(ws, { second, count: 1 });
 
     if (typeof data !== "string" || data.length > MAX_BYTES) return;
@@ -219,7 +232,7 @@ export class Room extends DurableObject<Env> {
         ws.serializeAttachment({ ...tag, name });
         if (tag.in) this.roster();
       }
-    } else if (msg.t === "answer" && typeof msg.sdp === "string") {
+    } else if (msg.t === "answer" && tag.in && typeof msg.sdp === "string") {
       send(host, { t: "answer", id: tag.id, sdp: msg.sdp });
     } else if (msg.t === "candidate" && tag.in
       && typeof msg.candidate === "string" && msg.candidate.length <= 2048

@@ -6,7 +6,7 @@
 
 pub mod tokens;
 
-pub use tokens::{Design, MIN_SIZE, SIZE, icon};
+pub use tokens::{ASPECT_RATIO, DESIGN_SIZE, Design, MAX_SIZE, MIN_SIZE, SIZE, icon};
 
 use morf::prelude::{El, Font};
 use morf_kit::{Tokens, art};

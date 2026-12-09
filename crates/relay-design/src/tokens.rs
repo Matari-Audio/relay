@@ -12,29 +12,34 @@ const BOLD: &[u8] = include_bytes!("../../../plugin/assets/barlow-700.ttf");
 const MONO: &[u8] = include_bytes!("../../../plugin/assets/martian-mono.ttf");
 const PIXEL: &[u8] = include_bytes!("../../../plugin/assets/silkscreen.ttf");
 const DEPARTURE: &[u8] = include_bytes!("../../../plugin/assets/departure-mono.ttf");
-/// Phosphor Bold, cut to the glyphs below.
-const ICONS: &[u8] = include_bytes!("../../../plugin/assets/phosphor-bold-relay.ttf");
+/// Material Symbols Outlined (static wght=500, opsz=20, non-rounded), subset to the glyphs below.
+const ICONS: &[u8] = include_bytes!("../../../plugin/assets/material-symbols-relay.ttf");
 
-/// Phosphor glyphs in the cut icon font.
+/// Material Symbols Outlined glyphs in the cut icon font.
 pub mod icon {
-    pub const COPY: char = '\u{E1CA}';
-    pub const DICE: char = '\u{E1EE}';
-    pub const EYE: char = '\u{E220}';
-    pub const EYE_OFF: char = '\u{E224}';
-    pub const CHECK: char = '\u{E182}';
-    pub const HASH: char = '\u{E2A2}';
-    pub const LINK: char = '\u{E2E6}';
-    pub const LOCK: char = '\u{E308}';
-    pub const WIFI: char = '\u{E4EA}';
-    pub const MIC: char = '\u{E326}';
-    pub const MIC_OFF: char = '\u{E328}';
-    pub const SPEAKER: char = '\u{E44A}';
-    pub const SPEAKER_OFF: char = '\u{E45A}';
+    pub const COPY: char = '\u{E14D}';
+    pub const DICE: char = '\u{EB40}';
+    pub const EYE: char = '\u{E8F4}';
+    pub const EYE_OFF: char = '\u{E8F5}';
+    pub const CHECK: char = '\u{E668}';
+    pub const HASH: char = '\u{E9EF}';
+    pub const LINK: char = '\u{E250}';
+    pub const LOCK: char = '\u{E899}';
+    pub const WIFI: char = '\u{E63E}';
+    pub const MIC: char = '\u{E31D}';
+    pub const MIC_OFF: char = '\u{E02B}';
+    pub const SPEAKER: char = '\u{E050}';
+    pub const SPEAKER_OFF: char = '\u{E04F}';
+    pub const THRU: char = '\u{E5C8}';
+    pub const HEADPHONES: char = '\u{F01F}';
 }
 
-/// Opening size and the smallest the host may shrink it to.
+/// Classic 1.0x design canvas, reduced aspect ratio, opening size (1.4x), and drag-to-scale bounds.
+pub const DESIGN_SIZE: (u32, u32) = (440, 156);
+pub const ASPECT_RATIO: (u32, u32) = (110, 39);
 pub const SIZE: (u32, u32) = (616, 218);
-pub const MIN_SIZE: (u32, u32) = (380, 150);
+pub const MIN_SIZE: (u32, u32) = (440, 156);
+pub const MAX_SIZE: (u32, u32) = (1760, 624);
 
 // Matari's Signal palette, Oklch. The listen page uses the matching sRGB.
 const BG: Color = Color::oklch(0.1735, 0.002, 286.2); // #101011
@@ -89,7 +94,7 @@ impl Design {
         let (silkscreen, departure, icons) = (
             load("Silkscreen", PIXEL),
             load("Departure Mono", DEPARTURE),
-            load("Phosphor", ICONS),
+            load("Material Symbols Outlined", ICONS),
         );
         let look = |fonts: Faces, pixel: bool| {
             let text = if pixel {
@@ -137,7 +142,7 @@ impl Design {
                     rail: 13.5,
                     thumb: 3.0,
                     dot: 6.0,
-                    icon: 12.0,
+                    icon: 14.0,
                 },
                 fonts,
                 chrome: morf_kit::Chrome::for_family(morf_kit::Family::Smooth, radius, stroke),

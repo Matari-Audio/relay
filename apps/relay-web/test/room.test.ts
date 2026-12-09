@@ -166,11 +166,17 @@ it("tells the host when a peer leaves, and peers when the host leaves", async ()
   expect(await q.next()).toEqual({ t: "error", code: "no-host" });
 });
 
-it("drops oversized and malformed messages, closes a flooding socket", async () => {
+it("drops oversized, malformed, and unadmitted messages, closes a flooding socket", async () => {
   const r = room();
   const h = await open(`/${r}/host?key=${KEY}`);
   await h.next();
   const p = await open(`/${r}/peer`);
+  await p.next();
+  // Unadmitted peer answers are dropped before host offer.
+  p.send({ t: "answer", sdp: "unadmitted" });
+  p.send({ t: "hello", kind: "web", auth: AUTH });
+  const { id } = await h.next();
+  h.send({ t: "offer", to: id, sdp: "host offer" });
   await p.next();
   p.send({ t: "answer", sdp: "x".repeat(17 * 1024) });
   p.ws.send("not json");

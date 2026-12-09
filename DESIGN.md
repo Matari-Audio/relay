@@ -18,7 +18,7 @@ fonts:
   pixel_body: Departure Mono
   standard_ui: Barlow 600/700
   standard_numbers: Martian Mono
-  icons: Phosphor Bold
+  icons: Material Symbols Outlined
 ---
 
 # Design System: RELAY Signal
@@ -47,9 +47,11 @@ Barlow and Martian Mono with 4px corners, retaining the Signal palette.
 
 - The header has Off / Connect. New instances connect automatically and a
   committed room edit enters it; Share/Join are internal transport roles.
-- One flat panel: room, password, link and status on the left; IN and OUT L/R
-  meters with gain handles on the right. The meter column remains visible at
-  the 380×150 minimum editor size.
+- One flat panel (`440×156` design canvas, opened at `616×218` = `1.4×`, drag-to-scale
+  with locked `110:39` aspect ratio from `440×156` up to `1760×624` = `4×`): room,
+  password, link and status on the left; IN and OUT L/R meters with square non-rounded
+  gain handles (dimming and slightly desaturating meter energy above the handle) and
+  color-coded Material Symbols Outlined mute/thru icon toggles on the right.
 - The RELAY wordmark opens changelog and Appearance controls. Pixel and
   Standard are the two explicit choices. The microphone icon stays in the
   header while sharing and opens listener strips. Each narrow charcoal strip

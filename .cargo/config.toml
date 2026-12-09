@@ -1,6 +1,13 @@
 [build]
 # Local edit loops use rustc incremental compilation. CI may set RUSTC_WRAPPER.
 
+[env]
+# Never auto-detect a distro-installed libcrypto.so (which collides with system
+# OpenSSL under mold and produces non-portable Linux plugin bundles); always
+# compile and statically link the vendored aws-lc-sys.
+AWS_LC_SYS_USE_SYSTEM = "0"
+AWS_LC_SYS_STATIC = "1"
+
 [alias]
 relay-check = "check --locked -p relay-domain --all-targets --all-features"
 relay-test = "nextest run --locked -p relay-domain --all-targets --all-features"

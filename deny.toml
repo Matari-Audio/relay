@@ -31,4 +31,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
   "https://github.com/Matari-Audio/moose",
   "https://github.com/Matari-Audio/MORF",
+  "https://github.com/Matari-Audio/morf-next",
+  "https://github.com/Matari-Audio/morf-kits",
 ]

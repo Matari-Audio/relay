@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tungstenite::{Error, Message};
 
 const PING_EVERY: Duration = Duration::from_secs(30);
+const PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_STAGGER: Duration = Duration::from_millis(250);
 
 pub enum Msg {
@@ -53,6 +54,7 @@ fn run(site: &str, url: &str, out: &Receiver<String>, inbox: &Sender<Msg>) {
                 return;
             }
             let mut ping = Instant::now();
+            let mut awaiting_pong: Option<Instant> = None;
             loop {
                 match out.try_recv() {
                     Ok(text) => {
@@ -68,15 +70,22 @@ fn run(site: &str, url: &str, out: &Receiver<String>, inbox: &Sender<Msg>) {
                     }
                     Err(TryRecvError::Empty) => {}
                 }
+                if awaiting_pong.is_some_and(|t| t.elapsed() >= PONG_TIMEOUT) {
+                    break;
+                }
                 if ping.elapsed() >= PING_EVERY {
                     ping = Instant::now();
+                    awaiting_pong.get_or_insert(ping);
                     if ws.send(Message::text("ping")).is_err() {
                         break;
                     }
                 }
                 match ws.read() {
-                    Ok(Message::Text(t)) if t.as_str() != "pong" => {
-                        if inbox.send(Msg::Text(t.as_str().to_owned())).is_err() {
+                    Ok(Message::Text(t)) => {
+                        awaiting_pong = None;
+                        if t.as_str() != "pong"
+                            && inbox.send(Msg::Text(t.as_str().to_owned())).is_err()
+                        {
                             return;
                         }
                     }

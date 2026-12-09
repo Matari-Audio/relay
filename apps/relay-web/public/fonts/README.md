@@ -1,6 +1,9 @@
-Google Sans Flex (variable: wght, wdth, ROND, opsz), SIL Open Font License 1.1.
-https://fonts.google.com/specimen/Google+Sans+Flex
+Departure Mono, SIL Open Font License 1.1 (`DepartureMono-OFL.txt`).
+https://departuremono.com
 
-Material Symbols Rounded, subset to the icons the listen page uses, Apache License 2.0.
+Silkscreen, SIL Open Font License 1.1 (`Silkscreen-OFL.txt`).
+https://fonts.google.com/specimen/Silkscreen
+
+Material Symbols Outlined (non-rounded, static wght=500 opsz=20), subset to the
+icons the listen page uses, Apache License 2.0.
 https://github.com/google/material-design-icons
-Regenerate the subset with the icon_names list in index.html's comment.

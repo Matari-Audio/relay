@@ -4,8 +4,8 @@ name: Release
 # CLAP + VST3 + AU for universal macOS (signed, notarized .pkg via
 # scripts/build-macos-signed.sh).
 # Main-branch changes and manual runs build and upload workflow artifacts. Pushing a v* tag
-# also creates the GitHub Release and publishes to the R2 manifest that drives
-# the matari-audio.com download panel (scripts/publish-release.py).
+# also creates the GitHub Release. Publishing to the shared matari-audio.com R2 manifest is
+# serialized centrally in the monorepo under concurrency group `site-manifest-publish`.
 # All secrets are Matari-Audio org secrets, same names as the other Matari plugins.
 
 on:
@@ -149,17 +149,3 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "RELAY $VERSION" --notes-file notes.md \
             artifacts/relay-linux/*.zip artifacts/relay-windows/*.zip artifacts/relay-macos/*.pkg
-      - name: Install bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - name: Upload to R2 and update the manifest
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          python3 scripts/publish-release.py \
-            --linux artifacts/relay-linux/relay-linux-*.zip \
-            --windows artifacts/relay-windows/relay-windows-*.zip \
-            --macos-pkg artifacts/relay-macos/RELAY-*-macos.pkg \
-            --provenance-url "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"

@@ -23,7 +23,9 @@ enum Kind {
 
 /// Map UDP `internal` (a socket bound to this machine's LAN address).
 pub fn map(internal: SocketAddrV4) -> Option<Mapping> {
-    let gw = netdev::get_default_gateway().ok()?.ipv4.first().copied();
+    let gw = netdev::get_default_gateway()
+        .ok()
+        .and_then(|g| g.ipv4.first().copied());
     if let Some(gw) = gw.map(|ip| SocketAddrV4::new(ip, PCP_PORT)) {
         let nonce: [u8; 12] = crate::random_key().as_bytes()[..12].try_into().ok()?;
         let reply = ask(internal, gw, &pcp_map(internal, nonce, LIFETIME));

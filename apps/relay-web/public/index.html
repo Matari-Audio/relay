@@ -1,13 +1,13 @@
 <!doctype html>
-<html lang="en" data-seed="relay">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#bdf500" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#394d00" media="(prefers-color-scheme: dark)">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#101011">
 <meta name="description" content="Listen to a RELAY room: live audio from the connected DAWs, peer to peer.">
 <title>RELAY</title>
+<link rel="icon" href="data:,">
 <meta property="og:site_name" content="RELAY by Matari Audio">
 <meta property="og:title" content="Listen on RELAY">
 <meta property="og:description" content="Live audio from the connected DAWs, peer to peer. Open the link and press Listen.">
@@ -21,202 +21,291 @@
   if (location.pathname === "/") document.documentElement.className = "home";
   if (window.self !== window.top) {
     document.documentElement.classList.add("embedded");
-    // The embedding page sizes the frame to the player: report on every resize, and when the page asks
-    // (its listener can attach after our first report).
     const report = () => parent.postMessage({ relayHeight: document.documentElement.scrollHeight }, "*");
     addEventListener("message", (e) => { if (e.source === parent && e.data === "relayHeight") report(); });
     addEventListener("DOMContentLoaded", () => new ResizeObserver(report).observe(document.body));
   }
 </script>
-<!-- The Matari design system (colour roles, shapes, motion, type axes): one source, served by the site. -->
-<link rel="stylesheet" id="ds" href="https://matari-audio.com/m3/tokens.css">
-<script>
-  if (/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) ds.href = `${document.referrer ? new URL(document.referrer).origin : "http://127.0.0.1:4391"}/m3/tokens.css`; // the site's dev server: the embedding page, else its usual port
-  else if (location.hostname.endsWith(".workers.dev")) ds.href = "/m3/tokens.css"; // previews ship a snapshot
-</script>
-<link rel="preload" href="/fonts/GoogleSansFlex.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/fonts/MaterialSymbolsRounded-relay.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/DepartureMono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/Silkscreen.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/MaterialSymbolsOutlined-relay.woff2" as="font" type="font/woff2" crossorigin>
 <style>
-@font-face { font-family: "Google Sans Flex"; src: url(/fonts/GoogleSansFlex.woff2) format("woff2"); font-weight: 1 1000; font-stretch: 25% 151%; font-display: swap; }
+@font-face { font-family: Departure; font-display: swap; src: url(/fonts/DepartureMono.woff2) format("woff2"); }
+@font-face { font-family: Silkscreen; font-display: swap; src: url(/fonts/Silkscreen.woff2) format("woff2"); }
 /* Icon subset: bolt check close content_copy group headphones ios_share key keyboard_arrow_down link lock mic
    mic_off person person_add piano play_arrow stop tag tune visibility visibility_off volume_down volume_off volume_up */
-@font-face { font-family: "Material Symbols Rounded"; src: url(/fonts/MaterialSymbolsRounded-relay.woff2) format("woff2"); font-weight: 500; font-display: block; }
+@font-face { font-family: "Material Symbols Outlined"; src: url(/fonts/MaterialSymbolsOutlined-relay.woff2) format("woff2"); font-weight: 500; font-display: block; }
 
-/* The player is the plugin: one boxed panel, controls on the left, meter strips on the right.
-   Shapes: 28 panel, 20 strips, 16 fields (12 focused), 12 meter tracks, connected button group with 8 inner corners. */
-:root { --warn: light-dark(#a66f00, #f4c04c); --panel: 28px; --card: 16px; --track: 12px; --full: 999px;
-  accent-color: var(--md-sys-color-primary); caret-color: var(--md-sys-color-primary); }
-::selection { background: var(--md-sys-color-primary-container); color: var(--md-sys-color-on-primary-container); }
+/* Classic RELAY Signal Pixel palette: matches the plugin editor 1:1. */
+:root {
+  --bg: #101011;
+  --field: #1c1c1e;
+  --hover: #28282b;
+  --line: #3b3b3e;
+  --well: #0a0a0b;
+  --text: #f2f2f2;
+  --dim: #a4a4a9;
+  --accent: #c6ff1f;
+  --ink: #101011;
+  --web: #38d9ff;
+  --yellow: #ffd21a;
+  --red: #ff2d46;
+  --r: 1px;
+  --mono: Departure, ui-monospace, monospace;
+  --pixel: Silkscreen, ui-monospace, monospace;
+  --ease: 120ms cubic-bezier(.22, 1, .36, 1);
+  color-scheme: dark;
+  accent-color: var(--accent);
+  caret-color: var(--accent);
+}
 * { box-sizing: border-box; }
-html { background: var(--md-sys-color-surface); scrollbar-color: var(--md-sys-color-outline) transparent; }
-.embedded, .embedded body { background: transparent; }
-body { margin: 0; min-height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 16px; color: var(--md-sys-color-on-surface); font: 400 14px/20px var(--font); }
-.embedded body { min-height: 0; padding: 8px; }
+::selection { background: var(--accent); color: var(--ink); }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 400 13px/1.35 var(--mono); }
+body { min-height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 16px; }
+html.embedded, html.embedded body { min-height: 0; background: transparent; padding: 0; }
 button, input, select { font: inherit; color: inherit; }
-button { border: 0; background: none; cursor: pointer; padding: 0; }
+button { border: 0; background: none; padding: 0; cursor: pointer; }
 [hidden], .home .room-only, html:not(.home) .home-only { display: none !important; }
-a { color: inherit; text-underline-offset: 3px; }
-:focus-visible { outline: 3px solid var(--md-sys-color-secondary); outline-offset: 2px; }
-.ms { font-family: "Material Symbols Rounded"; font-size: 24px; line-height: 1; font-weight: 500; font-variation-settings: "FILL" 0; user-select: none; display: inline-block; }
-.ms.f, [aria-pressed="true"] > .ms { font-variation-settings: "FILL" 1; }
-.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+a { color: var(--accent); text-decoration: none; text-underline-offset: 3px; }
+a:hover { text-decoration: underline; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ms { font-family: "Material Symbols Outlined"; font-size: 16px; line-height: 1; font-weight: 500; user-select: none; display: inline-block; flex: none;
+  font-feature-settings: "liga" 1; -webkit-font-smoothing: antialiased; }
 
-/* ---------- the panel: sized by its content, wraps instead of breakpoints ---------- */
-#card { width: fit-content; max-width: 100%; display: flex; flex-wrap: wrap; align-items: stretch; gap: 12px; padding: 12px;
-  border-radius: var(--panel); background: var(--md-sys-color-surface-container);
-  box-shadow: 0 1px 2px rgb(0 0 0 / .3), 0 2px 6px 2px rgb(0 0 0 / .15); }
-.side { flex: 1 1 auto; display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 4px; }
+#card {
+  width: fit-content; max-width: 100%; display: flex; flex-wrap: wrap; align-items: stretch; gap: 12px; padding: 12px;
+  background: var(--bg); border: 1px solid var(--line); border-radius: var(--r);
+}
+.side { flex: 1 1 280px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 
-.bar { display: flex; align-items: center; gap: 8px; height: 40px; }
-.logo { display: inline-flex; align-items: center; gap: 8px; padding-left: 4px; color: var(--md-sys-color-on-surface); font-size: 18px; font-weight: 800; font-stretch: 130%; letter-spacing: .02em; font-variation-settings: "ROND" 100; text-decoration: none; }
-#mark { width: 20px; height: 20px; overflow: visible; color: var(--md-sys-color-primary); }
-#mark path { fill: none; stroke: currentColor; stroke-width: 13; stroke-linecap: round; stroke-linejoin: round; }
-.live #mark .c { animation: ripple 1.8s cubic-bezier(.3, 1.6, .4, 1) infinite; } .live #mark .c2 { animation-delay: .14s; }
-@keyframes ripple { 30% { transform: translateX(9px); opacity: .5; } 60%, 100% { transform: none; opacity: 1; } }
-/* M3 loading indicator while joining; a sound-reactive shape while live. */
-#lamp { margin-left: auto; width: 32px; height: 32px; display: grid; place-items: center; }
-#lamp i { width: 22px; height: 22px; background: var(--md-sys-color-outline-variant); clip-path: var(--m3-circle); transition: clip-path var(--spring-expressive), background-color var(--effect); }
-#lamp.warn i { background: var(--md-sys-color-primary); animation: loading 2.1s infinite, spin 2.1s linear infinite; }
-#lamp.ok i { background: var(--md-sys-color-primary); clip-path: var(--m3-cookie-9); scale: calc(.8 + var(--lv, 0) * .35); rotate: calc(var(--rot, 0) * 1deg); transition: clip-path var(--spring-expressive), scale 70ms linear; }
-#lamp.bad i { background: var(--md-sys-color-error); clip-path: var(--m3-clover-4); }
-@keyframes loading { 0%, 100% { clip-path: var(--m3-soft-burst); } 14% { clip-path: var(--m3-cookie-9); } 28% { clip-path: var(--m3-pentagon); } 42% { clip-path: var(--m3-pill); }
-  57% { clip-path: var(--m3-sunny); } 71% { clip-path: var(--m3-cookie-4); } 85% { clip-path: var(--m3-oval); } }
-@keyframes spin { to { rotate: 1turn; } }
+.bar { display: flex; align-items: center; gap: 8px; height: 24px; }
+.logo { display: inline-flex; align-items: center; gap: 6px; margin: 0; color: var(--text); font: 400 14px/1 var(--pixel); letter-spacing: .02em; }
+#mark { width: 16px; height: 16px; overflow: visible; color: var(--text); stroke-width: 13; stroke-linecap: square; stroke-linejoin: miter; shape-rendering: crispEdges; }
+.live #mark { color: var(--accent); }
+.live #mark .c { animation: ripple 2.6s ease-out infinite; }
+.live #mark .c2 { animation-delay: .12s; }
+@keyframes ripple { 30% { transform: translateX(8px); opacity: .45; } 60%, 100% { transform: none; opacity: 1; } }
 
-/* Fields: tonal containers (no 2017 underline); the shape tightens on focus. */
-.tf { display: flex; align-items: center; gap: 8px; min-height: 56px; padding: 0 6px 0 16px; border-radius: var(--shape-l); background: var(--md-sys-color-surface-container-highest);
-  transition: border-radius var(--spring), box-shadow var(--effect); }
-.tf:focus-within { border-radius: var(--shape-m); box-shadow: inset 0 0 0 2px var(--md-sys-color-primary); }
-.tf > .ms { font-size: 20px; color: var(--md-sys-color-on-surface-variant); }
-.tf label { flex: 1; min-width: 0; display: grid; padding-block: 6px; }
-.tf small { font-size: 12px; line-height: 16px; color: var(--md-sys-color-on-surface-variant); }
-.tf:focus-within small { color: var(--md-sys-color-primary); }
-.tf input, .tf select { width: 100%; min-width: 12ch; padding: 0; border: 0; background: none; outline: none; font-size: 16px; line-height: 24px; appearance: none; text-overflow: ellipsis; }
-.tf input::placeholder { color: var(--md-sys-color-on-surface-variant); }
-.tf select option { background: var(--md-sys-color-surface-container-highest); color: var(--md-sys-color-on-surface); }
-#room { font-weight: 500; }
+#lamp { margin-left: auto; width: 14px; height: 14px; display: grid; place-items: center; }
+#lamp i { width: 7px; height: 7px; border-radius: var(--r); background: var(--dim); transition: background-color var(--ease); }
+#lamp.warn i { background: var(--yellow); animation: pulse 1.2s ease-in-out infinite; }
+#lamp.ok i { background: var(--accent); }
+#lamp.bad i { background: var(--red); }
+@keyframes pulse { 50% { opacity: .35; } }
 
-.meta { display: flex; gap: 0 6px; overflow: hidden; white-space: nowrap; padding: 0 4px; color: var(--md-sys-color-on-surface-variant); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; }
-.meta > :not(:first-child):not(#status:empty + *)::before { content: "·"; margin-right: 6px; }
+/* Flat Signal fields, matching the plugin's `#`, lock, and name rows */
+.tf {
+  display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 2px 0 8px;
+  border-radius: var(--r); background: var(--field); border: 1px solid transparent; transition: border-color var(--ease);
+}
+.tf:focus-within { border-color: var(--accent); }
+.tf > .ms { font-size: 16px; color: var(--dim); }
+.tf label { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
+.tf small { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.tf input, .tf select { flex: 1; width: 100%; min-width: 0; border: 0; background: none; outline: none; font: 400 13px/1.2 var(--mono); }
+.tf input::placeholder { color: var(--dim); }
+.tf select option { background: var(--field); color: var(--text); }
+
+.meta {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 16px;
+  color: var(--dim); font-size: 11px; line-height: 1.2;
+}
 #status:empty, .meta:not(:has(> :not([hidden], :empty))) { display: none; }
-#status { color: var(--md-sys-color-on-surface); font-weight: 500; }
-.live #status { color: var(--md-sys-color-primary); }
+#status { color: var(--text); }
+.live #status { color: var(--accent); }
 
-/* Actions: an M3 Expressive connected button group (2dp gap, inner corners 8, pressed shape morph). */
-.actions { display: flex; align-items: center; gap: 2px; margin-top: auto; }
-.actions > button { height: 56px; transition: border-radius var(--spring), background-color var(--effect); }
-#listen { flex: 1; padding: 0 24px 0 20px; border-radius: var(--shape-xl) var(--shape-s) var(--shape-s) var(--shape-xl); background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary);
-  display: inline-flex; align-items: center; justify-content: center; gap: 8px; font-size: 16px; font-weight: 600; font-stretch: 110%; }
-#listen:active { border-radius: var(--shape-m); }
-#listen[aria-pressed="true"] { border-radius: var(--shape-xl); background: var(--md-sys-color-tertiary); color: var(--md-sys-color-on-tertiary); }
-#listen .ms { font-size: 22px; }
-#listen .stop, #listen[aria-pressed="true"] .go { display: none; } #listen[aria-pressed="true"] .stop { display: inline-block; }
-.ib { position: relative; flex: none; width: 40px; height: 40px; display: grid; place-items: center; border-radius: var(--full); color: var(--md-sys-color-on-surface-variant); transition: background-color var(--effect); }
-.ib:hover { background: color-mix(in oklab, var(--md-sys-color-on-surface-variant) 8%, transparent); }
-.ib[aria-expanded="true"], .ib[aria-pressed="true"] { background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container); }
-.ib .ms { font-size: 22px; }
-.actions .ib { width: 56px; height: 56px; border-radius: var(--shape-s); background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container);
-  transition: border-radius var(--spring), background-color var(--effect); }
-.actions > :last-child.ib, .actions > .anchor:last-child .ib, .home .actions #mic { border-radius: var(--shape-s) var(--shape-xl) var(--shape-xl) var(--shape-s); }
-.actions .ib:active { border-radius: var(--shape-l); }
-.actions .ib[aria-pressed="true"], .actions .ib[aria-expanded="true"] { border-radius: var(--shape-xl); background: var(--md-sys-color-tertiary-container); color: var(--md-sys-color-on-tertiary-container); }
+.actions { display: flex; align-items: center; gap: 4px; margin-top: auto; }
+.actions > button { height: 32px; border-radius: var(--r); transition: background-color var(--ease), color var(--ease), border-color var(--ease); }
+#listen {
+  flex: 1; padding: 0 12px; background: var(--accent); color: var(--ink);
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  font: 400 12px/1 var(--pixel); letter-spacing: .03em; text-transform: uppercase;
+}
+#listen:hover { filter: brightness(1.06); }
+#listen[aria-pressed="true"] { background: var(--red); color: var(--ink); }
+#listen .ms { font-size: 16px; }
+#listen .stop, #listen[aria-pressed="true"] .go { display: none; }
+#listen[aria-pressed="true"] .stop { display: inline-block; }
+
+.ib {
+  position: relative; flex: none; width: 28px; height: 28px; display: grid; place-items: center;
+  border-radius: var(--r); color: var(--dim); transition: background-color var(--ease), color var(--ease), border-color var(--ease);
+}
+.ib:hover { background: var(--hover); color: var(--text); }
+.actions .ib { width: 32px; height: 32px; background: var(--field); border: 1px solid var(--line); color: var(--dim); }
+.actions .ib:hover { background: var(--hover); color: var(--text); }
+.actions .ib[aria-pressed="true"], .actions .ib[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); background: var(--field); }
+
 .anchor { position: relative; }
-.menu { position: absolute; right: 0; bottom: 48px; z-index: 5; min-width: 200px; padding: 8px 0; border-radius: 4px; background: var(--md-sys-color-surface-container-high); color: var(--md-sys-color-on-surface);
-  box-shadow: 0 2px 6px 2px rgb(0 0 0 / .15), 0 1px 2px rgb(0 0 0 / .3); }
-.menu button { display: flex; align-items: center; gap: 12px; width: 100%; height: 48px; padding: 0 16px; text-align: start; }
-.menu button:hover, .menu button:focus-visible { background: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent); outline: none; }
-.menu .ms { font-size: 20px; color: var(--md-sys-color-on-surface-variant); }
-#mic { overflow: hidden; }
-#mic::before { content: ""; position: absolute; inset: 0; background: var(--md-sys-color-tertiary); opacity: .35; transform: scaleY(var(--lvl, 0)); transform-origin: bottom; }
-#mic .ms { position: relative; }
-#mic.asking { animation: ask 1s ease-in-out infinite alternate; }
-@keyframes ask { to { background: color-mix(in oklab, var(--md-sys-color-on-surface) 12%, transparent); } }
-#mic.denied { color: var(--md-sys-color-error); }
-#mic:disabled { cursor: not-allowed; opacity: .38; }
-#settings { display: grid; gap: 8px; }
-#detail, #rtc-help { margin: 0; padding: 10px 12px; border-radius: 12px; background: var(--md-sys-color-surface-container-highest); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
-#detail.bad { background: var(--md-sys-color-error-container); color: var(--md-sys-color-on-error-container); }
-.about { margin: 0 4px; color: var(--md-sys-color-on-surface-variant); font-size: 12px; line-height: 16px; }
+.menu {
+  position: absolute; right: 0; bottom: 36px; z-index: 5; min-width: 180px; padding: 4px 0;
+  border-radius: var(--r); background: var(--field); border: 1px solid var(--line); color: var(--text);
+}
+.menu button { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 10px; text-align: start; font-size: 12px; }
+.menu button:hover, .menu button:focus-visible { background: var(--hover); outline: none; }
+.menu .ms { font-size: 16px; color: var(--dim); }
 
-/* ---------- strips ---------- */
+#mic { overflow: hidden; }
+#mic::before { content: ""; position: absolute; inset: 0; background: var(--accent); opacity: .24; transform: scaleY(var(--lvl, 0)); transform-origin: bottom; }
+#mic .ms { position: relative; }
+#mic.asking { animation: pulse 1s ease-in-out infinite; }
+#mic.denied { border-color: var(--red); color: var(--red); }
+#mic:disabled { cursor: not-allowed; opacity: .38; }
+
+#settings { display: grid; gap: 6px; }
+#detail, #rtc-help {
+  margin: 0; padding: 8px 10px; border-radius: var(--r); background: var(--field); border: 1px solid var(--line);
+  font-size: 12px; line-height: 1.4; overflow-wrap: anywhere;
+}
+#detail.bad { border-color: var(--red); color: var(--red); }
+.about { margin: 0; color: var(--dim); font-size: 11px; line-height: 1.4; }
+
+/* ---------- Classic Pixel Mixer Strips (color-coded, square handles, dim above handle, dim on mute) ---------- */
 #mixer { flex: 0 1 auto; display: flex; min-width: 0; }
 #strips { display: flex; gap: 6px; max-width: 100%; overflow-x: auto; scroll-snap-type: x proximity; overscroll-behavior-x: contain; }
-.strip { --acc: var(--md-sys-color-primary); --on-acc: var(--md-sys-color-on-primary); --bg: var(--md-sys-color-surface-container-high);
-  scroll-snap-align: start; flex: none; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 12px 8px 8px; border-radius: 20px; background: var(--bg); transition: opacity var(--effect); }
-.strip.web { --acc: var(--md-sys-color-tertiary); --on-acc: var(--md-sys-color-on-tertiary); }
-.strip.master { --bg: var(--md-sys-color-surface-container-highest); }
-.strip.off { opacity: .5; }
-.av { position: relative; isolation: isolate; width: 36px; height: 36px; display: grid; place-items: center; color: var(--on-acc); font-weight: 600; font-size: 15px; }
-.av::before { content: ""; position: absolute; inset: 0; z-index: -1; background: var(--acc); clip-path: var(--sh, var(--m3-circle));
-  scale: calc(.86 + var(--lv, 0) * .28); rotate: calc(var(--turn, 0) * 45deg); transition: clip-path var(--spring-expressive), scale 70ms linear, rotate var(--spring-expressive); }
-.strip.master .av::before { background: var(--md-sys-color-secondary-container); }
-.strip.master .av { color: var(--md-sys-color-on-secondary-container); }
-.strip.off .av::before { clip-path: var(--m3-circle); }
-.av .ms { font-size: 18px; }
+.strip {
+  --acc: var(--accent); --on-acc: var(--ink); --bg-s: var(--field);
+  scroll-snap-align: start; flex: none; display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 6px 6px 6px; border-radius: var(--r); background: var(--bg-s); border: 1px solid var(--line);
+  transition: opacity var(--ease), border-color var(--ease);
+}
+.strip.web { --acc: var(--web); --on-acc: var(--ink); }
+.strip.master { --bg-s: var(--bg); }
+.strip.off { opacity: .48; }
+.strip.off .ch .lo, .strip.off .ch .hi { filter: saturate(0); opacity: .45; }
+
+.av {
+  width: 24px; height: 24px; display: grid; place-items: center;
+  border-radius: var(--r); background: var(--well); border: 1px solid var(--acc);
+  color: var(--acc); font: 400 11px/1 var(--pixel);
+}
+.strip.master .av { border-color: var(--line); color: var(--text); }
+.strip.off .av { border-color: var(--line); color: var(--dim); }
+.av .ms { font-size: 15px; }
+
 .who { width: 7ch; text-align: center; }
-.who b { display: block; font-size: 12px; line-height: 16px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.who small { display: block; font-size: 11px; line-height: 14px; color: var(--md-sys-color-on-surface-variant); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Stereo meter and fader on one track (-60…+12 dB). Below the handle: full colour; above: same colour, dimmed. */
-.fader { position: relative; flex: 1; min-height: 9rem; width: 30px; display: flex; gap: 2px; touch-action: none; }
-.ch { position: relative; flex: 1; overflow: hidden; background: var(--md-sys-color-surface-container-lowest); border-radius: var(--track) 4px 4px var(--track); }
-.ch + .ch { border-radius: 4px var(--track) var(--track) 4px; }
-.ch .lo, .ch .hi { position: absolute; inset: 0; pointer-events: none;
-  background: linear-gradient(to top, var(--acc) 0 58%, var(--warn) 75%, var(--md-sys-color-error) 83%); }
+.who b { display: block; font-size: 11px; line-height: 14px; font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who small { display: block; font-size: 10px; line-height: 12px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Stereo meter + square fader (-60..+12 dB). Below handle: full color; above: dimmed & desaturated. */
+.fader { position: relative; flex: 1; min-height: 120px; width: 28px; display: flex; gap: 1px; touch-action: none; }
+.ch { position: relative; flex: 1; overflow: hidden; background: var(--well); border-radius: var(--r); }
+.ch .lo, .ch .hi {
+  position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(to top, var(--acc) 0 58%, var(--yellow) 75%, var(--red) 84%);
+}
 .ch .lo { clip-path: inset(calc((1 - min(var(--lv, 0), var(--g))) * 100%) 0 0 0); }
-.ch .hi { clip-path: inset(calc((1 - max(var(--lv, 0), var(--g))) * 100%) 0 calc(var(--g) * 100%) 0); opacity: .32; }
-.ch .hold { position: absolute; inset-inline: 0; bottom: calc(var(--hold, 0) * 100%); height: 2px; background: var(--md-sys-color-on-surface-variant); opacity: .6; }
-.fader .hd { position: absolute; left: -6px; right: -6px; bottom: calc(var(--g) * 100% - 2px); height: 4px; border-radius: 2px; background: var(--md-sys-color-on-surface);
-  box-shadow: 0 0 0 3px var(--bg); pointer-events: none; transition: left var(--spring), right var(--spring); }
-.fader:has(input:active) .hd { left: -2px; right: -2px; }
-.fader:has(input:focus-visible) .hd { outline: 2px solid var(--md-sys-color-secondary); outline-offset: 3px; }
-.fader input { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ns-resize; writing-mode: vertical-lr; direction: rtl; }
-/* Readout under the track, always visible, like the plugin. */
-.fader { margin-bottom: 18px; }
-.fader output { position: absolute; top: calc(100% + 4px); left: 50%; translate: -50% 0; font-size: 11px; line-height: 14px; font-weight: 500;
-  color: var(--md-sys-color-on-surface-variant); font-variant-numeric: tabular-nums; white-space: nowrap; pointer-events: none; }
-.fader:has(input:active) output, .fader:has(input:focus-visible) output { color: var(--md-sys-color-on-surface); }
+.ch .hi {
+  clip-path: inset(calc((1 - max(var(--lv, 0), var(--g))) * 100%) 0 calc(var(--g) * 100%) 0);
+  opacity: .38; filter: saturate(.52);
+}
+.ch .hold { position: absolute; inset-inline: 0; bottom: calc(var(--hold, 0) * 100%); height: 1.5px; background: var(--text); opacity: .85; }
+.strip.off .ch .hold { background: var(--dim); opacity: .5; }
+/* Square non-rounded fader handle matching the plugin */
+.fader .hd {
+  position: absolute; left: -1px; right: -1px; bottom: calc(var(--g) * 100% - 2.5px); height: 5px;
+  border-radius: 0; background: var(--text); border: 1px solid var(--bg); pointer-events: none;
+}
+.strip.off .fader .hd { background: var(--dim); }
+.fader:has(input:focus-visible) .hd { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fader input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ns-resize; writing-mode: vertical-lr; direction: rtl; }
+.fader output {
+  position: absolute; left: 50%; top: -2px; transform: translate(-50%, -100%); padding: 1px 4px;
+  border-radius: var(--r); background: var(--bg); border: 1px solid var(--line); color: var(--text);
+  font-size: 10px; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap;
+  pointer-events: none; opacity: 0; transition: opacity var(--ease); z-index: 3;
+}
+.fader:has(input:hover) output, .fader:has(input:focus-visible) output, .fader:has(input:active) output { opacity: 1; }
+
 .grp { display: flex; gap: 2px; }
-.grp button { width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--full); color: var(--md-sys-color-on-surface-variant); transition: background-color var(--effect), color var(--effect); }
-.grp button:hover { background: color-mix(in oklab, var(--md-sys-color-on-surface-variant) 8%, transparent); }
-.grp .mute[aria-pressed="true"] { background: var(--md-sys-color-error-container); color: var(--md-sys-color-on-error-container); }
-.grp .solo[aria-pressed="true"] { background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container); }
-.grp .ms { font-size: 17px; }
-#who { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
-#who li { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px 0 2px; border-radius: var(--full); background: var(--md-sys-color-surface-container-high); font-size: 12px; font-weight: 500; }
-#who li i { width: 24px; height: 24px; display: grid; place-items: center; border-radius: var(--full); background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container); font-style: normal; font-weight: 600; font-size: 11px; }
+.grp button {
+  width: 24px; height: 22px; display: grid; place-items: center; border-radius: var(--r);
+  background: var(--well); border: 1px solid var(--line); color: var(--dim);
+  transition: background-color var(--ease), color var(--ease), border-color var(--ease);
+}
+.grp button:hover { background: var(--hover); color: var(--text); }
+.grp button .ms { font-size: 14px; }
+.grp .mute[aria-pressed="true"] { background: var(--red); border-color: var(--red); color: var(--ink); }
+.grp .solo[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--ink); }
+
+#who { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px 2px 3px;
+  border-radius: var(--r); background: var(--field); border: 1px solid var(--line); font-size: 11px; color: var(--dim);
+}
+.chip i {
+  width: 14px; height: 14px; display: grid; place-items: center; border-radius: var(--r);
+  background: var(--accent); color: var(--ink); font: 400 9px/1 var(--pixel); font-style: normal;
+}
+.chip.web i { background: var(--web); }
+#count { font-size: 11px; color: var(--dim); margin-left: 2px; }
+.home #mixer, .home #lamp { display: none; }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
-  #lamp.ok i, .av::before { scale: 1; rotate: none; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+@media (forced-colors: active) {
+  .fader .hd { background: ButtonText; border-color: Canvas; }
+  .grp button[aria-pressed="true"] { background: Highlight; color: HighlightText; }
 }
 </style>
 </head>
 <body>
 <main id="card">
-  <form id="form" class="side" autocomplete="off">
+  <form class="side" id="form">
     <header class="bar">
-      <a class="logo" href="https://matari-audio.com/relay" target="_top"><svg id="mark" viewBox="0 0 100 100" aria-hidden="true"><circle cx="24" cy="50" r="9" fill="currentColor"/><path class="c" d="M42 26L56 50L42 74"/><path class="c c2" d="M66 26L80 50L66 74"/></svg>RELAY</a>
+      <h1 class="logo">
+        <svg id="mark" viewBox="0 0 100 100" aria-hidden="true">
+          <circle cx="24" cy="50" r="9" fill="currentColor" stroke="none"/>
+          <path class="c" d="M42 26L56 50L42 74" fill="none" stroke="currentColor"/>
+          <path class="c c2" d="M66 26L80 50L66 74" fill="none" stroke="currentColor"/>
+        </svg>
+        RELAY
+      </h1>
       <span id="lamp" aria-hidden="true"><i></i></span>
     </header>
-    <div class="tf"><span class="ms">tag</span><label><small>Room</small><input id="room" spellcheck="false" placeholder="From the plugin" enterkeyhint="go"></label>
-      <button type="button" class="ib room-only" id="copy" aria-label="Copy invite link" title="Copy invite link"><span class="ms">link</span></button></div>
-    <div class="tf"><span class="ms">lock</span><label><small>Password</small><input id="pw" type="password" autocomplete="off" placeholder="If the room has one"></label>
-      <button type="button" class="ib" id="eye" aria-label="Show password" aria-pressed="false"><span class="ms" id="slash">visibility</span></button></div>
-    <div class="tf"><span class="ms">person</span><label><small>Your name</small><input id="name" autocomplete="nickname" maxlength="24" placeholder="Shown to the room"></label></div>
-    <section id="settings" aria-label="More settings" hidden>
-      <div class="tf" id="input" hidden><span class="ms">mic</span><label><small>Microphone</small><select id="device"></select></label></div>
+
+    <div class="tf">
+      <span class="ms" aria-hidden="true">tag</span>
+      <label><small>Room</small><input id="room" aria-label="Room" autocomplete="off" spellcheck="false" placeholder="room-name" enterkeyhint="go"></label>
+      <button type="button" class="ib room-only" id="copy" aria-label="Copy listen link" title="Copy link"><span class="ms">content_copy</span></button>
+    </div>
+
+    <div class="tf">
+      <span class="ms" aria-hidden="true">lock</span>
+      <label><small>Password</small><input id="pw" aria-label="Password" type="password" autocomplete="off" placeholder="Password (optional)"></label>
+      <button type="button" class="ib" id="eye" aria-label="Show password" aria-pressed="false" title="Show password"><span class="ms" id="slash">visibility</span></button>
+    </div>
+
+    <div class="tf">
+      <span class="ms" aria-hidden="true">person</span>
+      <label><small>Name</small><input id="name" aria-label="Your name" autocomplete="nickname" maxlength="32" placeholder="Your name (optional)"></label>
+    </div>
+
+    <div class="meta room-only"><span id="status" role="status" aria-live="polite"></span><span id="kbps" hidden></span><span id="route" hidden></span></div>
+    <div id="who" class="room-only" hidden><span id="count"></span></div>
+
+    <section id="settings" aria-label="Microphone" hidden>
+      <div class="tf" id="input" hidden>
+        <span class="ms" aria-hidden="true">mic</span>
+        <label><small>Microphone</small><select id="device" aria-label="Microphone"></select></label>
+      </div>
     </section>
-    <div class="meta"><span id="status" role="status" aria-live="polite"></span><span id="kbps" title="Incoming audio bitrate" hidden></span><span id="chips" hidden><span id="route"></span></span><span id="locked" hidden>Password</span><span id="count" hidden></span></div>
-    <ul id="who" class="room-only" aria-label="Listening"></ul>
+
     <p id="detail" role="status" aria-live="polite" hidden></p>
-    <p class="about home-only"><a href="https://matari-audio.com/relay" target="_top">Get the plugin</a></p>
-    <p id="rtc-help" role="status" aria-live="polite" hidden>In Firefox or Zen, open <code>about:config</code> and check that <code>media.peerconnection.enabled</code> is true. WebRTC can reveal network addresses to other peers. <a href="https://support.mozilla.org/en-US/kb/about-config-editor-firefox">About advanced settings</a></p>
+    <p id="rtc-help" role="status" aria-live="polite" hidden>In Firefox or Zen, open <code>about:config</code> and check that <code>media.peerconnection.enabled</code> is true. <a href="https://support.mozilla.org/en-US/kb/about-config-editor-firefox">About advanced settings</a></p>
+    <p class="about home-only"><a href="https://matari-audio.com/relay">Get the plugin</a></p>
+
     <div class="actions">
-      <button id="listen" aria-pressed="false"><span class="ms f go">play_arrow</span><span class="ms f stop">stop</span><span id="label">Listen</span></button>
-      <button type="button" class="ib" id="mic" aria-pressed="false" aria-label="Talk: send your mic to the room"><span class="ms">mic</span></button>
-      <button type="button" class="ib room-only" id="tune" aria-expanded="false" aria-controls="settings" aria-label="Name and microphone"><span class="ms">tune</span></button>
+      <button type="submit" id="listen" aria-pressed="false">
+        <span class="ms go" aria-hidden="true">play_arrow</span>
+        <span class="ms stop" aria-hidden="true">stop</span>
+        <span id="label">Listen</span>
+      </button>
+      <button type="button" class="ib room-only" id="mic" aria-pressed="false" aria-label="Talk" title="Talk"><span class="ms">mic</span></button>
+      <button type="button" class="ib room-only" id="tune" aria-expanded="false" aria-controls="settings" aria-label="Microphone" title="Microphone"><span class="ms">tune</span></button>
       <div class="anchor room-only">
-        <button type="button" class="ib" id="more" aria-label="More" aria-expanded="false" aria-haspopup="menu" aria-controls="menu"><span class="ms">keyboard_arrow_down</span></button>
+        <button type="button" class="ib" id="more" aria-label="More" aria-expanded="false" aria-haspopup="menu" aria-controls="menu" title="More"><span class="ms">keyboard_arrow_down</span></button>
         <div class="menu" id="menu" role="menu" hidden>
           <button type="button" role="menuitem" id="copy-pw"><span class="ms">key</span>Copy password</button>
           <button type="button" role="menuitem" id="share"><span class="ms">ios_share</span>Share…</button>
@@ -228,10 +317,10 @@ a { color: inherit; text-underline-offset: 3px; }
   <section id="mixer" aria-label="Mixer">
     <div id="strips">
       <div class="strip master" id="master">
-        <div class="av" aria-hidden="true"><span class="ms f">headphones</span></div>
+        <div class="av" aria-hidden="true"><span class="ms">headphones</span></div>
         <div class="fader"><span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span><span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span><span class="hd"></span><output id="gain"></output>
           <input id="vol" type="range" min="-60" max="12" step="0.5" value="0" aria-label="Output volume"></div>
-        <div class="grp"><button type="button" class="mute" id="mute-all" aria-pressed="false" aria-label="Mute output"><span class="ms">volume_off</span></button></div>
+        <div class="grp"><button type="button" class="mute" id="mute-all" aria-pressed="false" aria-label="Mute output" title="Mute output"><span class="ms">volume_off</span></button></div>
       </div>
     </div>
   </section>
@@ -243,7 +332,7 @@ a { color: inherit; text-underline-offset: 3px; }
     <div class="who"><b></b><small></small></div>
     <div class="fader"><span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span><span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span><span class="hd"></span><output></output>
       <input type="range" min="-60" max="12" step="0.5" value="0"></div>
-    <div class="grp"><button type="button" class="mute" aria-pressed="false"><span class="ms">volume_off</span></button><button type="button" class="solo" aria-pressed="false"><span class="ms">headphones</span></button></div>
+    <div class="grp"><button type="button" class="mute" aria-pressed="false" title="Mute"><span class="ms">volume_off</span></button><button type="button" class="solo" aria-pressed="false" title="Solo"><span class="ms">headphones</span></button></div>
   </div>
 </template>
 

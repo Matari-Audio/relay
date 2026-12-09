@@ -315,9 +315,12 @@ function connect() {
   }
   ws = sock;
   waitFor(15_000, "Connection timed out", "Check your connection and press Listen to retry.");
-  sock.onopen = () => { if (sock === ws) timing.socket = performance.now(); };
+  sock.relayPong = Date.now();
+  sock.onopen = () => { if (sock === ws) { sock.relayPong = Date.now(); timing.socket = performance.now(); } };
   sock.onmessage = ({ data }) => {
-    if (!on || sock !== ws || data === "pong") return;
+    if (sock !== ws) return;
+    sock.relayPong = Date.now();
+    if (!on || data === "pong") return;
     let m;
     try { m = JSON.parse(data); } catch {
       return fail("Connection error", "The server sent an invalid response. Press Listen to retry.");
@@ -400,9 +403,10 @@ async function answer(sdp, acceptedServers, trickle = false) {
   };
   conn.ontrack = ({ track, streams, receiver }) => {
     if (conn !== pc || sock !== ws) return;
-    // Ask for the smallest jitter buffer the browser allows.
-    if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0;
-    if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
+    // Low-latency jitter floor (30 ms) avoids NetEQ thrashing on routine WiFi jitter.
+    // playoutDelayHint is in seconds; RTCRtpReceiver.jitterBufferTarget is in milliseconds.
+    if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0.03;
+    if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 30;
     const stream = streams[0] ?? new MediaStream([track]);
     // relay-slot-<n>: one person (sources hosts); anything else: the host's mix.
     const slot = /^relay-slot-(\d+)$/.exec(stream.id ?? "")?.[1];
@@ -754,7 +758,14 @@ $("share").onclick = () => { navigator.share({ title: `RELAY: ${room}`, url: lin
 document.addEventListener("click", (e) => { if (!$("menu").hidden && !$("menu").contains(e.target)) menu(false); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("menu").hidden) { menu(false); $("more").focus(); } });
 
-setInterval(() => ws?.readyState === 1 && ws.send("ping"), 30_000);
+setInterval(() => {
+  if (ws?.readyState !== 1) return;
+  if (ws.relayPong && Date.now() - ws.relayPong > 45_000) {
+    ws.close();
+    return;
+  }
+  ws.send("ping");
+}, 30_000);
 // Incoming bitrate (all tracks) and route: the host adapts bitrate to the slowest listener's line.
 let rxBytes = 0;
 setInterval(async () => {
@@ -763,7 +774,12 @@ setInterval(async () => {
   let bytes = 0, route = "";
   report?.forEach((r) => {
     if (r.type === "inbound-rtp" && r.kind === "audio") bytes += r.bytesReceived;
-    if (r.type === "transport") route = report.get(report.get(r.selectedCandidatePairId)?.remoteCandidateId)?.candidateType ?? "";
+    if (r.type === "transport") {
+      const pair = report.get(r.selectedCandidatePairId);
+      const loc = report.get(pair?.localCandidateId)?.candidateType;
+      const rem = report.get(pair?.remoteCandidateId)?.candidateType;
+      route = loc === "relay" || rem === "relay" ? "relay" : (rem ?? loc ?? "");
+    }
   });
   const kbps = Math.round(((bytes - rxBytes) * 8) / 1000);
   rxBytes = bytes;

@@ -48,7 +48,11 @@ function browser({ webRtc = true, constructorThrows = false, rejectOffer = false
     async setLocalDescription(description) { this.localDescription = description; }
     close() { this.connectionState = "closed"; }
     state(state) { this.connectionState = state; this.onconnectionstatechange(); }
-    track() { this.ontrack({ track: {}, streams: [{}], receiver: {} }); }
+    track(receiver = { playoutDelayHint: null, jitterBufferTarget: null }) {
+      this.lastReceiver = receiver;
+      this.ontrack({ track: {}, streams: [{}], receiver });
+      return receiver;
+    }
   }
   const node = () => ({ connect() { return node(); }, disconnect() {}, gain: { setTargetAtTime() {} } });
   class Audio {
@@ -262,4 +266,17 @@ test("asks for per-person sources and keeps each person's mute per room", async 
   page.elements.get("strip>.mute").onclick();
   assert.equal(JSON.parse(page.storage["mix:test-room"]).Host.mute, true);
   assert.equal(page.elements.get("count").textContent, "2 in room");
+});
+
+test("sets 30 ms jitter buffer units (0.03 s playoutDelayHint, 30 ms jitterBufferTarget)", async () => {
+  const page = browser();
+  page.click();
+  const socket = page.sockets[0];
+  socket.message({ t: "ice", servers: [] });
+  await flush();
+  socket.message(offer);
+  await flush();
+  const receiver = page.peers[0].track();
+  assert.equal(receiver.playoutDelayHint, 0.03);
+  assert.equal(receiver.jitterBufferTarget, 30);
 });

@@ -18,16 +18,6 @@ pub(crate) use RelayParamsParamId as P;
 /// −60 dB, the meters' linear floor: signals at or below it never wake an idle editor.
 const METER_FLOOR: f32 = 0.001;
 
-const ALL_PARAMS: [P; 7] = [
-    P::Mode,
-    P::Output,
-    P::Input,
-    P::Quality,
-    P::MuteInput,
-    P::MuteOutput,
-    P::Passthrough,
-];
-
 #[derive(ParamEnum, Debug)]
 pub enum Mode {
     #[name = "Off"]
@@ -84,8 +74,34 @@ pub struct RelayParams {
     /// False: Matari's pixel style. True: the smooth Barlow style.
     #[persist = "standard_ui"]
     pub standard_ui: RwLock<bool>,
+    /// Last closed editor size as `"WxH"`, empty for default [`ui::SIZE`].
+    #[persist = "editor_size"]
+    pub editor_size: RwLock<String>,
     #[persist = "session"]
     pub link: Session,
+}
+
+/// Projects any logical size onto RELAY's locked `ASPECT_RATIO` using the same
+/// canonical `moose_core::editor::fit_size` rule as VST3/CLAP/AU host wrappers.
+#[must_use]
+pub(crate) fn fit_editor_size(w: u32, h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return ui::SIZE;
+    }
+    moose_core::editor::fit_size(w, h, ui::MIN_SIZE, ui::MAX_SIZE, Some(ui::ASPECT_RATIO))
+}
+
+impl RelayParams {
+    /// Restores the saved editor logical size, fitted to RELAY's aspect ratio
+    /// and clamped to `[MIN_SIZE, MAX_SIZE]`.
+    #[must_use]
+    pub(crate) fn saved_editor_size(&self) -> (u32, u32) {
+        let s = self.editor_size.read().unwrap();
+        s.split_once('x')
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map_or(ui::SIZE, |(w, h)| fit_editor_size(w, h))
+    }
 }
 
 /// The editor's and link's handle on [`Shared`]; saves room, password,
@@ -197,10 +213,11 @@ pub struct RelayProcessor {
     dry: f32,
     /// The activation rate, clamped to what the link encodes.
     rate: u32,
+    /// Last `parameter_edit_epoch` pushed to `bridge` so AU (whose `AuHost`
+    /// inherits a no-op `set_editor_waker`) still wakes quiet editors.
+    ui_epoch: u64,
     /// Where `deactivate` parks this processor for the next activation.
     home: Weak<Mutex<Wire>>,
-    /// Param edit count last synced into `bridge` for an open editor.
-    ui_epoch: u64,
 }
 
 impl RelayProcessor {
@@ -221,8 +238,8 @@ impl RelayProcessor {
             gain: [1.0; 2],
             dry: 1.0,
             rate: 48_000,
-            home,
             ui_epoch: 0,
+            home,
         }
     }
 }
@@ -333,11 +350,21 @@ impl Plugin for Relay {
         // A mono output shows on both rails.
         let (out_l, out_r) = (out[0], out[outs.saturating_sub(1)]);
         shared.peaks.push([in_l, in_r, out_l, out_r]);
-        // Lock-free wake for an open morf-next editor via TypedBridge: zero allocs,
+        // Lock-free wake for an open MORF 2 editor via TypedBridge: zero allocs,
         // zero blocking locks, and 0 Hz idle when params and meters are quiet.
+        // CLAP/VST3 also wake when stopped via `PluginContext::set_editor_waker`;
+        // this epoch check keeps AU (whose `AuHost` has a no-op waker) live too.
         let epoch = params.output.parameter_edit_epoch();
         if epoch != state.ui_epoch {
-            for p in ALL_PARAMS {
+            for p in [
+                P::Mode,
+                P::Output,
+                P::Input,
+                P::Quality,
+                P::MuteInput,
+                P::MuteOutput,
+                P::Passthrough,
+            ] {
                 let norm = params.get_normalized(p.into()).unwrap_or(0.0);
                 state.bridge.set_from_host(p, norm as f32);
             }
@@ -440,9 +467,11 @@ mod state {
         assert_eq!(texts(&b), texts(&a));
         assert!(!*b.params().standard_ui.read().unwrap());
         *b.params().standard_ui.write().unwrap() = true;
+        *b.params().editor_size.write().unwrap() = "880x312".into();
         let mut c = PluginShell::create();
         restore_plugin(&mut c, &snapshot_plugin(&b)).unwrap();
         assert!(*c.params().standard_ui.read().unwrap());
+        assert_eq!(c.params().saved_editor_size(), (880, 312));
         assert_eq!(values(&c), values(&a));
         assert_eq!(texts(&c), texts(&a));
     }
@@ -479,7 +508,7 @@ mod reset_realtime_tests {
     fn process_and_bridge_wake_are_realtime_clean() {
         // 1. Full plugin process() under rt-paranoid with param automation and non-zero audio.
         assert_realtime_clean(|| {
-            driver!(PluginShell)
+            let _ = driver!(PluginShell)
                 .duration(Duration::from_millis(40))
                 .input(InputSource::Constant(0.25))
                 .script(|s| {
@@ -517,5 +546,21 @@ mod reset_realtime_tests {
             "audio-side TypedBridge updates must wake editor with zero allocations"
         );
         ed.close();
+    }
+
+    #[test]
+    fn fit_editor_size_enforces_aspect_ratio_and_bounds() {
+        assert_eq!(fit_editor_size(0, 0), ui::SIZE);
+        assert_eq!(fit_editor_size(200, 100), ui::MIN_SIZE);
+        assert_eq!(fit_editor_size(4000, 2000), ui::MAX_SIZE);
+        assert_eq!(fit_editor_size(880, 312), (880, 312));
+
+        // Off-ratio host resize fits inside the requested rectangle at 110:39.
+        let fitted = fit_editor_size(1000, 312);
+        assert_eq!(fitted, (880, 312));
+
+        let params = RelayParams::default();
+        *params.editor_size.write().unwrap() = "1000x312".into();
+        assert_eq!(params.saved_editor_size(), (880, 312));
     }
 }
