@@ -27,7 +27,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libgl1-mesa-dev libx11-xcb-dev \
             libxcb-util-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libxcursor-dev libxrandr-dev libxi-dev
+            libxkbcommon-dev libxkbcommon-x11-dev libxcursor-dev libxrandr-dev libxi-dev libwayland-dev
       - name: Check workspace
         run: flock --close /tmp/morf-cargo.lock cargo check --workspace --all-targets --locked
       - name: Test workspace
