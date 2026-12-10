@@ -8,9 +8,9 @@ publish = false
 description = "RELAY's design system: Signal tokens, fonts and the brand mark, composed from the MORF 2 kits"
 
 [dependencies]
-morf = { git = "https://github.com/Matari-Audio/morf-next" }
-morf-kit = { git = "https://github.com/Matari-Audio/morf-kits" }
-morf-kit-data = { git = "https://github.com/Matari-Audio/morf-kits" }
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit-data = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 
 [package.metadata.morf-kit]
 # The editor composes kit components and this crate only (tools/check-design-system.py).
