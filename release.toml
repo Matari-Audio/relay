@@ -1,0 +1,27 @@
+# Standalone release metadata exported to Matari-Audio/relay.
+# Consumed by shared reusable workflows in Matari-Audio/.github on free GitHub-hosted runners.
+
+[project]
+name = "relay"
+visibility = "public"
+mirror = "copybara"
+mirror_repo = "Matari-Audio/relay"
+version_manifest = "plugin/Cargo.toml"
+changelog = "CHANGELOG.md"
+
+[release]
+product_id = "relay"
+display_name = "RELAY"
+bundle_stem = "RELAY"
+plane = "public-mirror"
+channels = ["preview", "stable"]
+r2_publish = true
+github_release = true
+formats = ["CLAP", "VST3", "AU"]
+linux_formats = ["CLAP", "VST3"]
+windows_formats = ["CLAP", "VST3"]
+macos_formats = ["CLAP", "VST3", "AU"]
+macos_bundle_id = "com.matariaudio.relay.pkg"
+macos_mode = "native-moose"
+moose_workdir = "plugin"
+retention = 8
