@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use moose_core::editor::{Editor, PluginContext};
-use moose_morf::kit::open_url;
+use moose_morf::kit::{append_plugin_utm, open_url};
 use moose_morf::{Params, PluginEditor};
 use morf::prelude::{Align, El, Justify, Len, Size, Ui, col, row, spacer};
 use morf_kit::{
@@ -326,7 +326,14 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
             .tone(Tone::Accent)
             .inline();
         if link.clicked() {
-            open_url(&url);
+            let attributed = append_plugin_utm(
+                &url,
+                "relay",
+                "listen_page",
+                env!("CARGO_PKG_VERSION"),
+                "free",
+            );
+            open_url(&attributed);
         }
         let ink = link.ink();
         let text = if pixel {
