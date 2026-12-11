@@ -2,7 +2,7 @@
 
 ## 0.6.0 (2026-12-10)
 
-<!-- KURV changelog categories: feat: | fix: | improvement: | optimization: -->
+<!-- RELAY changelog categories: feat: | fix: | improvement: | optimization: -->
 - feat: **MORF 2 native GPU editor** — Rebuilt the entire plugin interface on Matari's MORF 2 native GPU renderer with crisp HiDPI text and meters, zero-CPU 0 Hz idle event loop (wakes only for audio or input), and smooth locked-aspect 110:39 drag-to-scale from 440×156 up to 1760×624 (4×) with persisted window size across reopens.
 - feat: **Classic Signal Pixel look (plugin + web player)** — Unified RELAY's signature Signal Pixel aesthetic across both the native plugin and the browser listen page (`relay.matari-audio.com`), with sharp Material Symbols Outlined icons, square fader handles, dimmed/desaturated meter headroom above the handle, color-coded Mute and Thru controls, and dim-on-mute visual feedback.
 - feat: **Standard UI & privacy masking** — Added visible password and LAN-address masking toggles in Standard mode alongside one-click room link copy with automatic confirmation reset.
@@ -13,7 +13,7 @@
 
 ## 0.5.3 (2026-12-01)
 
-<!-- KURV changelog categories: feat: | fix: | improvement: | optimization: -->
+<!-- RELAY changelog categories: feat: | fix: | improvement: | optimization: -->
 - optimization: The editor builds its UI and parses its fonts when first opened, not when the host creates the plugin. Meters read block peaks through the shared moose audio tap.
 
 ## 0.5.2
