@@ -145,7 +145,7 @@ impl Design {
                     icon: 14.0,
                 },
                 fonts,
-                chrome: morf_kit::Chrome::for_family(morf_kit::Family::Smooth, radius, stroke),
+                chrome: morf_kit::Chrome::for_family(morf_kit::Family::Studio, radius, stroke),
             }
         };
         let standard = Faces {
