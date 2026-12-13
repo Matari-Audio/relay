@@ -2,14 +2,14 @@
 
 ## 0.6.0 (2026-12-10)
 
-<!-- RELAY changelog categories: feat: | fix: | improvement: | optimization: -->
-- feat: **MORF 2 native GPU editor** — Rebuilt the entire plugin interface on Matari's MORF 2 native GPU renderer with crisp HiDPI text and meters, zero-CPU 0 Hz idle event loop (wakes only for audio or input), and smooth locked-aspect 110:39 drag-to-scale from 440×156 up to 1760×624 (4×) with persisted window size across reopens.
-- feat: **Classic Signal Pixel look (plugin + web player)** — Unified RELAY's signature Signal Pixel aesthetic across both the native plugin and the browser listen page (`relay.matari-audio.com`), with sharp Material Symbols Outlined icons, square fader handles, dimmed/desaturated meter headroom above the handle, color-coded Mute and Thru controls, and dim-on-mute visual feedback.
-- feat: **Standard UI & privacy masking** — Added visible password and LAN-address masking toggles in Standard mode alongside one-click room link copy with automatic confirmation reset.
-- improvement: **IN/OUT fader unity marks & browser jitter buffer** — Added clear 0 dB unity marks on both IN and OUT faders, smoothed the browser playback floor to a 30 ms jitter buffer, and unified double-click, keyboard focus, and modifier-key handling across every control.
-- improvement: **Lazy editor startup & shared audio tap** — The editor now builds its UI and parses fonts lazily on first open rather than during plugin instantiation, and meters read block peaks through the shared MOOSE wait-free audio tap.
-- fix: **NAT traversal, WebRTC reliability & room limits** — Added dual STUN probing (UDP/3478 and UDP/19302) with 25 s NAT pinhole keepalive refresh, half-open WebSocket timeout detection on both native plugin and browser player, UPnP port-mapping fallback when gateway lookup fails, aligned 16-peer room cap, and accurate Relayed route detection.
-- optimization: **Zero-SQLite signaling & browser-only Opus skip** — Eliminated Durable Object SQLite storage writes and non-hibernated refusal sockets on the signaling worker, and skipped unused plugin-side Opus encoding when no native peers are connected during browser-only sessions.
+<!-- RELAY external changelog categories: feat: | fix: | improvement: | optimization: -->
+- feat: **New GPU-accelerated UI** — Rebuilt the plugin interface on our updated UI framework with crisp HiDPI text and meters, zero-CPU idle rendering, and locked-aspect drag-to-scale from 440×156 up to 1760×624 (4×) with persisted window size across reopens.
+- feat: **Classic Signal Pixel look (plugin + web player)** — Unified RELAY's Signal Pixel look across both the native plugin and the browser listen page (`relay.matari-audio.com`), with square fader handles, dimmed headroom meters, color-coded Mute and Thru controls, and dim-on-mute feedback.
+- feat: **Standard UI & privacy masking** — Added password and LAN-address masking toggles in Standard mode alongside one-click room link copy with confirmation.
+- improvement: **IN/OUT unity marks & browser jitter buffer** — Added 0 dB unity marks on IN and OUT faders, smoothed browser playback to a 30 ms jitter buffer, and unified double-click, keyboard focus, and modifier-key handling.
+- improvement: **Faster plugin startup** — The editor now initializes lazily on first open instead of during plugin load.
+- fix: **NAT traversal, WebRTC reliability & room limits** — Improved peer discovery with dual STUN probing and keepalive refresh, added half-open connection timeout recovery on both plugin and browser player, UPnP port-mapping fallback, aligned 16-peer room limits, and accurate relay-route detection.
+- optimization: **Lower server & CPU overhead** — Reduced signaling server overhead and skipped unused Opus encoding when only browser listeners are connected.
 
 ## 0.5.3 (2026-12-01)
 
