@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1 (2026-12-14)
+
+<!-- RELAY external changelog categories: feat: | fix: | improvement: | optimization: -->
+- fix: **Native Direct3D 11 Windows GPU rendering & DAW stability** — Switched Windows GPU rendering to Direct3D 11 with host-thread editor timers and improved DPI/resize handling, fixing editor freezes and crashes in Bitwig Studio and other Windows DAWs.
+- improvement: **Improved crash & freeze diagnostics** — Added lightweight host-safe lifecycle and crash diagnostics to catch UI freezes and unexpected errors across DAW hosts.
+
 ## 0.6.0 (2026-12-10)
 
 <!-- RELAY external changelog categories: feat: | fix: | improvement: | optimization: -->
