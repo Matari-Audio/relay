@@ -67,9 +67,9 @@ jobs:
             libx11-dev libx11-xcb-dev libxcb1-dev libasound2-dev pkg-config
       - uses: Swatinem/rust-cache@v2
         with:
-          key: cargo-moose
+          key: cargo-moose-58936e90
       - name: Install cargo-moose
-        run: cargo install --git https://github.com/Matari-Audio/moose --rev f8f4b79125f8ed61153eeb66a99d31b6b9817182 cargo-moose --locked
+        run: cargo install --git https://github.com/Matari-Audio/moose --rev 58936e904225cf5181236d65f4e927e632b8dc27 cargo-moose --locked
       - name: Build bundles
         working-directory: plugin
         run: cargo moose build --clap --vst3 --target ${{ matrix.target }} --target-cpu baseline
@@ -107,9 +107,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
-          key: cargo-moose
+          key: cargo-moose-58936e90
       - name: Install cargo-moose
-        run: cargo install --git https://github.com/Matari-Audio/moose --rev f8f4b79125f8ed61153eeb66a99d31b6b9817182 cargo-moose --locked
+        run: cargo install --git https://github.com/Matari-Audio/moose --rev 58936e904225cf5181236d65f4e927e632b8dc27 cargo-moose --locked
       - name: Build, sign, notarize, and staple
         env:
           APPLE_APPLICATION_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_APPLICATION_CERTIFICATE_P12_BASE64 }}
