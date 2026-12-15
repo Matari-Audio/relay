@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2 (2026-12-15)
+
+<!-- Categories: feat: | fix: | improvement: | optimization: -->
+- fix: **Windows 10 & 11 GPU rendering, DPI scaling, and keyboard focus** — Fixed embedded window presentation on Windows 10/11 DAW hosts, restored reliable VST3/Win32 keyboard focus, and fixed Windows 10 opaque backdrop and dark titlebar handling.
+- optimization: **Display-synced frame pacing across Windows, macOS, and Linux** — Switched editor refresh to monitor-synced VBlank pacing on Windows, ProMotion-aware DisplayLink pacing on macOS, and Wayland frame callbacks on Linux for smoother meters and lower CPU usage.
+- improvement: **Sharper UI typography** — Added cross-platform pixel-grid font hinting for crisper small labels and fader readouts on standard and HiDPI displays.
+- improvement: **Expanded graphics & stability diagnostics** — Crash, freeze, and software-fallback diagnostics now capture GPU adapter, graphics API, driver, and display details across all platforms.
+
 ## 0.6.1 (2026-12-14)
 
 <!-- RELAY external changelog categories: feat: | fix: | improvement: | optimization: -->
