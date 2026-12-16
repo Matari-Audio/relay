@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     timeout-minutes: 45
     env:
       APP_GIT_REVISION: ${{ github.sha }}
