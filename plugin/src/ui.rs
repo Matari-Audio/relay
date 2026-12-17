@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use moose_core::editor::{Editor, PluginContext};
 use moose_morf::kit::{append_plugin_utm, open_url};
 use moose_morf::{Params, PluginEditor};
-use morf::prelude::{Align, El, Justify, Len, Size, Ui, col, row, spacer};
+use morf::prelude::{Align, El, HostBounds, Justify, Len, ResizePolicy, Ui, col, row, spacer};
 use morf_kit::{
     Bind, Face, Ranged, Tokens, Tone, Type, activated, dot, flip, ink_text, label, panel,
     vertical_label,
@@ -30,9 +30,13 @@ use relay_design::icon::{
     CHECK, COPY, DICE, EYE, EYE_OFF, HASH, LINK, LOCK, MIC, MIC_OFF, SPEAKER, SPEAKER_OFF, THRU,
     WIFI,
 };
-pub(crate) use relay_design::{ASPECT_RATIO, DESIGN_SIZE, MAX_SIZE, MIN_SIZE, SIZE};
+pub(crate) use relay_design::{DESIGN_SIZE, MAX_SIZE, MIN_SIZE, SIZE};
 
 use crate::{P, RelayParams};
+
+pub(crate) const HOST_BOUNDS: HostBounds = HostBounds::new(DESIGN_SIZE, MIN_SIZE)
+    .with_max(MAX_SIZE)
+    .with_policy(ResizePolicy::Proportional);
 
 /// Meter floor, dB.
 const FLOOR: f32 = -60.0;
@@ -170,14 +174,8 @@ impl morf::host::View for Relay {
         self.p.cancel();
     }
 
-    fn zoom(&self, window: Size) -> f64 {
-        let zx = f64::from(window.w) / f64::from(DESIGN_SIZE.0);
-        let zy = f64::from(window.h) / f64::from(DESIGN_SIZE.1);
-        zx.min(zy).clamp(0.5, 4.0)
-    }
-
-    fn min_size(&self) -> Size {
-        Size::new(MIN_SIZE.0 as f32, MIN_SIZE.1 as f32)
+    fn host_bounds(&self) -> Option<HostBounds> {
+        Some(HOST_BOUNDS)
     }
 }
 
@@ -822,9 +820,7 @@ pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
         *view_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
         Relay::new(Arc::clone(&params), Some(ctx))
     };
-    let editor = PluginEditor::new("RELAY", initial_size, MIN_SIZE, view)
-        .max_size_limit(MAX_SIZE)
-        .with_aspect_ratio(ASPECT_RATIO.0, ASPECT_RATIO.1)
+    let mut editor = PluginEditor::from_bounds("RELAY", HOST_BOUNDS, view)
         .on_close_size(move |(w, h)| {
             let (w, h) = crate::fit_editor_size(w, h);
             *save_params.editor_size.write().unwrap() = format!("{w}x{h}");
@@ -843,6 +839,7 @@ pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
             let hook = wake.map(|w| Box::new(move || w.wake()) as Box<dyn Fn() + Send + Sync>);
             *shared.ui_wake.lock().unwrap_or_else(|e| e.into_inner()) = hook;
         });
+    let _ = editor.set_size(initial_size.0, initial_size.1);
     Box::new(editor)
 }
 
@@ -1068,26 +1065,44 @@ mod tests {
         }
     }
 
-    /// Axiom: dragging the window scales the whole UI proportionally via `View::zoom`, locks
-    /// aspect ratio on the moose `Editor`, and keeps pointer hit-testing exact at zoomed HiDPI.
+    /// Axiom: dragging the window scales the whole UI proportionally via declarative `HostBounds`,
+    /// locks aspect ratio on the moose `Editor`, restores persisted `editor_size`, and keeps
+    /// pointer hit-testing exact at zoomed HiDPI.
     #[test]
     fn drag_to_scale_zooms_proportionally_and_preserves_hit_testing() {
         let p = params();
         let ed_box = editor(Arc::clone(&p));
-        assert_eq!(ed_box.aspect_ratio(), Some(ASPECT_RATIO));
+        assert_eq!(ed_box.size(), SIZE);
+        assert_eq!(ed_box.aspect_ratio(), HOST_BOUNDS.effective_aspect_ratio());
         assert_eq!(ed_box.min_size(), MIN_SIZE);
         assert_eq!(ed_box.max_size(), MAX_SIZE);
 
+        *p.editor_size.write().unwrap() = "880x312".into();
+        let restored_ed = editor(Arc::clone(&p));
+        assert_eq!(restored_ed.size(), (880, 312));
+        *p.editor_size.write().unwrap() = String::new();
+
         let view = Relay::new(Arc::clone(&p), None);
-        assert!((view.zoom(Size::new(440.0, 156.0)) - 1.0).abs() < 1e-6);
-        assert!((view.zoom(Size::new(880.0, 312.0)) - 2.0).abs() < 1e-6);
-        assert!((view.zoom(Size::new(1760.0, 624.0)) - 4.0).abs() < 1e-6);
-        // Off-aspect host window picks the limiting axis so nothing clips.
-        assert!((view.zoom(Size::new(1100.0, 312.0)) - 2.0).abs() < 1e-6);
+        assert_eq!(view.host_bounds(), Some(HOST_BOUNDS));
 
         let mut ed = MorfEditor::open(ParentWindow::Headless, SIZE.0, SIZE.1, 1.0, "RELAY", view)
             .expect("open");
         assert!(ed.tick(1.0 / 60.0).expect("init"));
+        for (logical, want_zoom) in [
+            ((440, 156), 1.0),
+            ((880, 312), 2.0),
+            ((1760, 624), 4.0),
+            // Off-aspect host window picks the limiting axis so nothing clips.
+            ((1100, 312), 2.0),
+        ] {
+            ed.resize(logical.0, logical.1, 1.5);
+            assert!(ed.tick(1.0 / 60.0).expect("render resized"));
+            assert!(
+                (ed.driver().zoom() - want_zoom).abs() < 1e-3,
+                "zoom at {logical:?}: got {}, want {want_zoom}",
+                ed.driver().zoom()
+            );
+        }
         ed.resize(880, 312, 1.5);
         assert!(ed.tick(1.0 / 60.0).expect("render at 2x zoom"));
         assert!((ed.driver().zoom() - 2.0).abs() < 1e-3);
@@ -1120,6 +1135,46 @@ mod tests {
             );
         }
         ed.close();
+    }
+
+    #[test]
+    fn resize_to_2x_then_shrink_back_to_min_size_succeeds() {
+        let p = params();
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            SIZE.0,
+            SIZE.1,
+            1.0,
+            "RELAY",
+            Relay::new(Arc::clone(&p), None),
+        )
+        .expect("open headless editor");
+        ed.set_declared_min_size(MIN_SIZE);
+        ed.set_max_size(Some(MAX_SIZE));
+        assert!(ed.tick(1.0 / 60.0).expect("initial tick"));
+
+        // Grow to 2x design size (880x312 -> zoom = 2.0) and verify bounded_min_size stays at MIN_SIZE.
+        let size_2x = (DESIGN_SIZE.0 * 2, DESIGN_SIZE.1 * 2);
+        ed.resize(size_2x.0, size_2x.1, 1.0);
+        assert!(ed.tick(1.0 / 60.0).expect("2x tick"));
+        assert!((ed.driver().zoom() - 2.0).abs() < 1e-3);
+        assert_eq!(ed.bounded_min_size(), MIN_SIZE);
+
+        // Shrink all the way back to MIN_SIZE (440x156 -> zoom = 1.0) without floor ratchet.
+        ed.resize(MIN_SIZE.0, MIN_SIZE.1, 1.0);
+        assert!(ed.tick(1.0 / 60.0).expect("shrink to MIN_SIZE tick"));
+        assert_eq!(ed.logical_size(), MIN_SIZE);
+        assert!((ed.driver().zoom() - 1.0).abs() < 1e-3);
+        assert_eq!(ed.bounded_min_size(), MIN_SIZE);
+        ed.close();
+
+        // Also verify Moose `Editor::set_size` through `editor(p)`: 2x -> MIN_SIZE round-trip.
+        let mut host_ed = editor(Arc::clone(&p));
+        assert!(host_ed.set_size(size_2x.0, size_2x.1));
+        assert_eq!(host_ed.size(), size_2x);
+        assert_eq!(host_ed.min_size(), MIN_SIZE);
+        assert!(host_ed.set_size(MIN_SIZE.0, MIN_SIZE.1));
+        assert_eq!(host_ed.size(), MIN_SIZE);
     }
 
     /// End-to-end headless + live Vulkan `MorfEditor` for RELAY at 1x and
