@@ -93,7 +93,7 @@ jobs:
 
   macos:
     name: Build, sign and notarize macOS
-    runs-on: macos-15
+    runs-on: ${{ vars.RUNNER_OSS_MACOS || 'macos-15' }}
     timeout-minutes: 90
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -132,7 +132,7 @@ jobs:
     name: GitHub Release and matari-audio.com
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build, macos]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     timeout-minutes: 30
     permissions:
       contents: write

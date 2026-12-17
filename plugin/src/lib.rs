@@ -81,14 +81,20 @@ pub struct RelayParams {
     pub link: Session,
 }
 
-/// Projects any logical size onto RELAY's locked `ASPECT_RATIO` using the same
+/// Projects any logical size onto RELAY's locked aspect ratio using the same
 /// canonical `moose_core::editor::fit_size` rule as VST3/CLAP/AU host wrappers.
 #[must_use]
 pub(crate) fn fit_editor_size(w: u32, h: u32) -> (u32, u32) {
     if w == 0 || h == 0 {
         return ui::SIZE;
     }
-    moose_core::editor::fit_size(w, h, ui::MIN_SIZE, ui::MAX_SIZE, Some(ui::ASPECT_RATIO))
+    moose_core::editor::fit_size(
+        w,
+        h,
+        ui::MIN_SIZE,
+        ui::MAX_SIZE,
+        ui::HOST_BOUNDS.effective_aspect_ratio(),
+    )
 }
 
 impl RelayParams {

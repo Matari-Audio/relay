@@ -16,7 +16,7 @@ concurrency:
 jobs:
   web:
     name: Frozen install, typecheck, and build
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     timeout-minutes: 20
     steps:
       - name: Checkout

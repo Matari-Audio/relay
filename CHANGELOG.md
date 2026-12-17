@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.3 (2026-12-16)
+
+<!-- Categories: feat: | fix: | improvement: | optimization: -->
+- fix: **Smooth proportional shrink-back & HiDPI window scaling** — Fixed shrinking the plugin window back down to its 440×156 minimum size after zooming up, fixed Windows CLAP and HiDPI DAW hosts leaving an unscaled border during window drags, preserved initial dimensions on Retina/HiDPI displays, and prevented XWayland double-scaling on Linux.
+- improvement: **Accurate crash & startup-freeze diagnostics** — Eliminated false startup-freeze reports after normal rendering, embedded exact build commit IDs, and deduplicated GPU fallback telemetry to one report per session.
+
 ## 0.6.2 (2026-12-15)
 
 <!-- Categories: feat: | fix: | improvement: | optimization: -->
