@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use moose_core::editor::{Editor, PluginContext};
 use moose_morf::kit::{append_plugin_utm, open_url};
-use moose_morf::{Params, PluginEditor};
+use moose_morf::{Params, PluginEditor, WakeSlot};
 use morf::prelude::{Align, El, HostBounds, Justify, Len, ResizePolicy, Ui, col, row, spacer};
 use morf_kit::{
     Bind, Face, Ranged, Tokens, Tone, Type, activated, dot, flip, ink_text, label, panel,
@@ -806,29 +806,24 @@ pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
     let initial_size = params.saved_editor_size();
     let save_params = Arc::clone(&params);
     let (shared, bridge) = (Arc::clone(&params.link.0), params.link.2.clone());
-    let wake_slot: Arc<std::sync::Mutex<Option<moose_morf::WakeHandle>>> = Arc::default();
+    let wake = WakeSlot::new();
     let ctx_slot: Arc<std::sync::Mutex<Option<PluginContext>>> = Arc::default();
-    let view_wake = Arc::clone(&wake_slot);
+    let view_wake = wake.clone();
     let view_ctx = Arc::clone(&ctx_slot);
     let view = move |ctx: PluginContext| {
-        let slot = Arc::clone(&view_wake);
-        ctx.set_editor_waker(Some(Arc::new(move || {
-            if let Some(w) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                w.wake();
-            }
-        })));
+        ctx.set_editor_waker(Some(view_wake.waker()));
         *view_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
         Relay::new(Arc::clone(&params), Some(ctx))
     };
     Box::new(
         PluginEditor::from_bounds("RELAY", HOST_BOUNDS, view)
             .with_initial_size(initial_size.0, initial_size.1)
+            .with_wake_slot(wake)
             .on_close_size(move |(w, h)| {
                 let (w, h) = crate::fit_editor_size(w, h);
                 *save_params.editor_size.write().unwrap() = format!("{w}x{h}");
             })
             .on_wake(move |wake| {
-                *wake_slot.lock().unwrap_or_else(|e| e.into_inner()) = wake.clone();
                 match &wake {
                     Some(wake) => bridge.attach_wake(wake.clone()),
                     None => {
