@@ -1662,6 +1662,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "morf-kit-shell"
+version = "2.0.0"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#7667889621ad387deb9ea614602ee9bfc30447b1"
+dependencies = [
+ "morf",
+ "morf-kit",
+]
+
+[[package]]
 name = "morf-layout"
 version = "2.0.0"
 source = "git+https://github.com/Matari-Audio/MORF?branch=v2#7667889621ad387deb9ea614602ee9bfc30447b1"
@@ -2275,6 +2284,7 @@ dependencies = [
  "morf-kit-controls",
  "morf-kit-data",
  "morf-kit-entry",
+ "morf-kit-shell",
  "relay-core",
  "relay-design",
 ]
