@@ -740,11 +740,11 @@ fn meter_icon_toggle(
 fn about(ui: &mut Ui, t: &Tokens, standard_ui: &RwLock<bool>, scroll: &mut usize) -> El {
     const CHANGELOG: &str = include_str!("../../CHANGELOG.md");
     const FULL: &str = "https://github.com/Matari-Audio/relay/blob/main/CHANGELOG.md";
-    let latest = CHANGELOG.split("\n## ").nth(1).unwrap_or_default();
-    let lines: Vec<&str> = latest
-        .lines()
-        .filter_map(|l| l.strip_prefix("- "))
-        .collect();
+    let lines: Vec<String> = morf_kit_shell::about::parse_changelog(CHANGELOG)
+        .into_iter()
+        .next()
+        .map(|r| r.lines)
+        .unwrap_or_default();
     // The notes scroll a whole note per wheel step, not by pixels.
     let wheel = ui.wheel_over("notes").y;
     if wheel < 0.0 {
@@ -820,27 +820,29 @@ pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
         *view_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
         Relay::new(Arc::clone(&params), Some(ctx))
     };
-    let mut editor = PluginEditor::from_bounds("RELAY", HOST_BOUNDS, view)
-        .on_close_size(move |(w, h)| {
-            let (w, h) = crate::fit_editor_size(w, h);
-            *save_params.editor_size.write().unwrap() = format!("{w}x{h}");
-        })
-        .on_wake(move |wake| {
-            *wake_slot.lock().unwrap_or_else(|e| e.into_inner()) = wake.clone();
-            match &wake {
-                Some(wake) => bridge.attach_wake(wake.clone()),
-                None => {
-                    bridge.cancel_active_edits();
-                    if let Some(ctx) = ctx_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        ctx.set_editor_waker(None);
+    Box::new(
+        PluginEditor::from_bounds("RELAY", HOST_BOUNDS, view)
+            .with_initial_size(initial_size.0, initial_size.1)
+            .on_close_size(move |(w, h)| {
+                let (w, h) = crate::fit_editor_size(w, h);
+                *save_params.editor_size.write().unwrap() = format!("{w}x{h}");
+            })
+            .on_wake(move |wake| {
+                *wake_slot.lock().unwrap_or_else(|e| e.into_inner()) = wake.clone();
+                match &wake {
+                    Some(wake) => bridge.attach_wake(wake.clone()),
+                    None => {
+                        bridge.cancel_active_edits();
+                        if let Some(ctx) = ctx_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            ctx.set_editor_waker(None);
+                        }
                     }
                 }
-            }
-            let hook = wake.map(|w| Box::new(move || w.wake()) as Box<dyn Fn() + Send + Sync>);
-            *shared.ui_wake.lock().unwrap_or_else(|e| e.into_inner()) = hook;
-        });
-    let _ = editor.set_size(initial_size.0, initial_size.1);
-    Box::new(editor)
+                let hook = wake.map(|w| Box::new(move || w.wake()) as Box<dyn Fn() + Send + Sync>);
+                *shared.ui_wake.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+            }),
+    )
 }
 
 #[cfg(test)]
