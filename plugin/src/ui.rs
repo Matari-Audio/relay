@@ -84,7 +84,6 @@ struct Local {
     /// The status is live: the mark ripples.
     live: bool,
     mic_scroll: usize,
-    note_scroll: usize,
 }
 
 /// The editor's view: host state it reads plus what only it remembers.
@@ -112,6 +111,8 @@ pub(crate) struct Relay {
     /// Highest IN and OUT since the last reset, linear.
     max: [f32; 2],
     local: Local,
+    #[cfg(test)]
+    changelog_override: Option<String>,
 }
 
 impl Relay {
@@ -137,6 +138,8 @@ impl Relay {
             epoch: u64::MAX,
             max: [0.0; 2],
             local: Local::default(),
+            #[cfg(test)]
+            changelog_override: None,
         }
     }
 
@@ -429,7 +432,14 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         .el();
 
     let body = if v.local.about {
-        about(ui, t, &v.params.standard_ui, &mut v.local.note_scroll)
+        #[cfg(test)]
+        let changelog = v
+            .changelog_override
+            .as_deref()
+            .unwrap_or(include_str!("../../CHANGELOG.md"));
+        #[cfg(not(test))]
+        let changelog = include_str!("../../CHANGELOG.md");
+        about(ui, t, &v.params.standard_ui, changelog)
     } else if picked == 1 && v.local.mic_panel {
         microphones(ui, t, v)
     } else {
@@ -737,26 +747,21 @@ fn meter_icon_toggle(
 }
 
 /// Changelog and the editor's saved appearance preference.
-fn about(ui: &mut Ui, t: &Tokens, standard_ui: &RwLock<bool>, scroll: &mut usize) -> El {
-    const CHANGELOG: &str = include_str!("../../CHANGELOG.md");
+fn about(ui: &mut Ui, t: &Tokens, standard_ui: &RwLock<bool>, changelog: &str) -> El {
     const FULL: &str = "https://github.com/Matari-Audio/relay/blob/main/CHANGELOG.md";
-    let lines: Vec<String> = morf_kit_shell::about::parse_changelog(CHANGELOG)
+    let lines: Vec<String> = morf_kit_shell::about::parse_changelog(changelog)
         .into_iter()
         .next()
         .map(|r| r.lines)
         .unwrap_or_default();
-    // The notes scroll a whole note per wheel step, not by pixels.
-    let wheel = ui.wheel_over("notes").y;
-    if wheel < 0.0 {
-        *scroll = (*scroll + 1).min(lines.len().saturating_sub(1));
-    } else if wheel > 0.0 {
-        *scroll = scroll.saturating_sub(1);
-    }
-    let notes = lines.iter().enumerate().skip(*scroll).map(|(i, l)| {
+    let notes = lines.iter().enumerate().map(|(i, l)| {
         label(t, format!("·  {l}"))
             .ty(Type::Caption)
             .tone(Tone::Dim)
             .el()
+            .wrap_text()
+            .w(Len::Pct(100.0))
+            .min_w(0.0)
             .id(format!("note-{i}"))
     });
     let full = button(ui, t, "changelog", "Open the full changelog")
@@ -784,18 +789,30 @@ fn about(ui: &mut Ui, t: &Tokens, standard_ui: &RwLock<bool>, scroll: &mut usize
         spacer(),
         appearance.el(),
     ]);
-    // Scrolls when the notes outgrow the window; the link stays below.
-    let notes = col(notes).gap(t.space.hair).align(Align::Start).id("notes");
+    // Scrolls smoothly by pixels when wrapped notes outgrow the viewport; the link stays below.
+    // Right padding clears the overlay scrollbar gutter so wrapped lines never collide with it.
+    let notes = col(notes)
+        .gap(t.space.hair)
+        .pad((0.0, t.space.m, 0.0, 0.0))
+        .align(Align::Stretch)
+        .scroll_y()
+        .id("notes")
+        .min_w(0.0)
+        .min_h(0.0)
+        .basis(0.0)
+        .grow(1.0);
     panel(
         t,
         Tone::Field,
         [
             version,
             choices.gap(t.space.xxs).align(Align::Center),
-            notes.basis(0.0).grow(1.0).clip(),
+            notes,
             full.el(),
         ],
     )
+    .min_w(0.0)
+    .min_h(0.0)
     .basis(0.0)
     .grow(1.0)
 }
@@ -1249,5 +1266,600 @@ mod tests {
             *p.link.0.ui_wake.lock().unwrap() = None;
             ed.close();
         }
+    }
+
+    /// Regression: long changelog entries wrap inside the About panel without horizontal
+    /// truncation, scroll smoothly by pixels clamped to `max(0, content_h - viewport_h)`, and
+    /// never delete notes into empty space when all notes fit inside the viewport.
+    #[test]
+    fn about_changelog_wraps_and_scroll_clamps_without_dropping_notes() {
+        use morf::prelude::PointerInput;
+
+        let wheel_over = |h: &mut Harness<Relay>, id: &str, dy: f32| {
+            let r = h.rect(id);
+            let pos = Vec2::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+            h.frame(Input {
+                pointer: PointerInput {
+                    pos: Some(pos),
+                    ..PointerInput::default()
+                },
+                wheel: Vec2::new(0.0, dy),
+                ..Input::default()
+            });
+            // One extra frame so post-wheel layout reflects the updated scroll offset.
+            h.frame(Input {
+                pointer: PointerInput {
+                    pos: Some(pos),
+                    ..PointerInput::default()
+                },
+                ..Input::default()
+            });
+        };
+
+        // Case 1: Real CHANGELOG.md with long (>150-char) entries in both looks and sizes.
+        for standard in [false, true] {
+            for size in [MIN_SIZE, SIZE] {
+                let p = params();
+                *p.standard_ui.write().unwrap() = standard;
+                let mut h = Harness::new(Relay::new(p, None), size);
+                h.click("about");
+                h.frame(Input::default());
+
+                let notes = h.rect("notes");
+                let n0 = h.rect("note-0");
+                let n1 = h.rect("note-1");
+                assert!(
+                    notes.w > 100.0 && notes.h > 0.0,
+                    "notes viewport has area (standard={standard}, size={size:?}): {notes:?}"
+                );
+                // Wrapped text must fit horizontally inside `notes` without clipping off the right.
+                for (name, r) in [("note-0", n0), ("note-1", n1)] {
+                    assert!(
+                        r.x >= notes.x - 0.5 && r.x + r.w <= notes.x + notes.w + 0.5,
+                        "{name} must wrap inside notes width (standard={standard}, size={size:?}): {r:?} vs {notes:?}"
+                    );
+                }
+                // The first 0.6.3 bullet is >300 chars, so it must wrap across multiple lines.
+                assert!(
+                    n0.h > 20.0,
+                    "long note-0 must wrap onto multiple lines (standard={standard}, size={size:?}): {n0:?}"
+                );
+                assert!(
+                    n0.y + n0.h <= n1.y + 0.5,
+                    "wrapped notes must stack without overlap: n0={n0:?} n1={n1:?}"
+                );
+
+                // Smooth pixel scrolling clamped to max(0, content_h - viewport_h); note-0 stays in tree.
+                let content_h = (n1.y + n1.h) - n0.y;
+                let max_scroll = (content_h - notes.h).max(0.0);
+                if size == MIN_SIZE {
+                    assert!(
+                        max_scroll > 0.0,
+                        "wrapped 0.6.3 notes overflow MIN_SIZE viewport (standard={standard}): content_h={content_h}, viewport_h={}",
+                        notes.h
+                    );
+                }
+
+                if max_scroll > 0.0 {
+                    let step = 20.0_f32.min(max_scroll);
+                    wheel_over(&mut h, "notes", step);
+                    let sy_step = h.ui.scroll_y("notes");
+                    assert!(
+                        (sy_step - step).abs() < 1.0,
+                        "wheel down scrolls smoothly by pixels (standard={standard}, size={size:?}): got {sy_step}, want {step}"
+                    );
+                    assert!(
+                        h.ui.rect("note-0").is_some(),
+                        "note-0 remains in tree while scrolled (never deleted via .skip)"
+                    );
+
+                    // Overscrolling past the bottom clamps at max_scroll (no empty void).
+                    wheel_over(&mut h, "notes", 5000.0);
+                    let sy_end = h.ui.scroll_y("notes");
+                    assert!(
+                        (sy_end - max_scroll).abs() < 1.0,
+                        "scroll clamps at content_h - viewport_h: got {sy_end}, want {max_scroll}"
+                    );
+                    let n1_end = h.rect("note-1");
+                    assert!(
+                        (n1_end.y + n1_end.h - (notes.y + notes.h)).abs() < 1.5,
+                        "last note bottom aligns with viewport bottom at max scroll: n1={n1_end:?} notes={notes:?}"
+                    );
+
+                    // Scrolling back up clamps at 0.0.
+                    wheel_over(&mut h, "notes", -5000.0);
+                    assert!(
+                        h.ui.scroll_y("notes").abs() < 1e-3,
+                        "scroll clamps back to 0.0: got {}",
+                        h.ui.scroll_y("notes")
+                    );
+                } else {
+                    // When all wrapped notes fit inside the viewport, wheel scroll is a strict no-op.
+                    for dy in [40.0, -40.0, 200.0, -200.0] {
+                        wheel_over(&mut h, "notes", dy);
+                        assert_eq!(
+                            h.ui.scroll_y("notes"),
+                            0.0,
+                            "scroll must be a no-op when wrapped notes fit (standard={standard}, size={size:?}, dy={dy})"
+                        );
+                        assert_eq!(h.rect("note-0"), n0);
+                        assert_eq!(h.rect("note-1"), n1);
+                    }
+                }
+            }
+        }
+
+        // Case 2: Short notes that fit completely inside even MIN_SIZE — wheel scroll must be a
+        // no-op and never delete note-0 into empty space.
+        const FITTING_CHANGELOG: &str = "# Changelog\n\n## 0.6.3\n\n- Short fix.\n- Short tweak.\n";
+        for standard in [false, true] {
+            for size in [MIN_SIZE, SIZE] {
+                let p = params();
+                *p.standard_ui.write().unwrap() = standard;
+                let mut view = Relay::new(p, None);
+                view.changelog_override = Some(FITTING_CHANGELOG.to_owned());
+                let mut h = Harness::new(view, size);
+                h.click("about");
+                h.frame(Input::default());
+
+                let notes = h.rect("notes");
+                let n0_before = h.rect("note-0");
+                let n1_before = h.rect("note-1");
+                assert!(
+                    n1_before.y + n1_before.h <= notes.y + notes.h + 0.5,
+                    "short notes fit inside notes viewport (standard={standard}, size={size:?}): n1={n1_before:?} notes={notes:?}"
+                );
+
+                // Try scrolling in both directions (covering both wheel signs).
+                for dy in [40.0, -40.0, 200.0, -200.0] {
+                    wheel_over(&mut h, "notes", dy);
+                    assert_eq!(
+                        h.ui.scroll_y("notes"),
+                        0.0,
+                        "scroll must be a no-op when all notes fit (standard={standard}, size={size:?}, dy={dy})"
+                    );
+                    assert_eq!(
+                        h.rect("note-0"),
+                        n0_before,
+                        "note-0 must not disappear or shift when content fits (standard={standard}, size={size:?}, dy={dy})"
+                    );
+                    assert_eq!(
+                        h.rect("note-1"),
+                        n1_before,
+                        "note-1 must stay in place when content fits (standard={standard}, size={size:?}, dy={dy})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Headless MORF rendering regression: compares full redraw (`FrameDamage::Full`) against
+    /// retained/tiled redraw (`FrameDamage::Tiles`) while toggling the About panel and stepping
+    /// changelog scroll, asserting pixel-exact equivalence (catching stale or ghosted text strips)
+    /// on both the CPU `SoftwareRenderer` tile path and the native GPU presenter when available.
+    #[test]
+    fn about_toggle_and_scroll_full_vs_tiled_redraw_pixel_exact() {
+        use morf::prelude::{Button, Buttons, PointerInput};
+        use morf::renderer::{Pixmap, SoftwareRenderer};
+
+        let assert_rgba_exact = |label: &str, retained: &[u8], full: &[u8], w: u32| {
+            assert_eq!(retained.len(), full.len(), "{label}: buffer lengths match");
+            if retained != full {
+                let (ret_px, _) = retained.as_chunks::<4>();
+                let (full_px, _) = full.as_chunks::<4>();
+                let (idx, (a, b)) = ret_px
+                    .iter()
+                    .zip(full_px)
+                    .enumerate()
+                    .find(|(_, (a, b))| a != b)
+                    .expect("buffers differ");
+                let (x, y) = (idx as u32 % w, idx as u32 / w);
+                let diff_count = ret_px.iter().zip(full_px).filter(|(a, b)| a != b).count();
+                panic!(
+                    "{label}: retained/tiled redraw diverged from full redraw at ({x}, {y}): \
+                     retained={a:?} full={b:?} ({diff_count} differing pixels)"
+                );
+            }
+        };
+
+        // 1. CPU SoftwareRenderer retained/tiled path vs fresh full redraw (runs everywhere).
+        let (w, h) = MIN_SIZE;
+        let full_area = f32::from(w as u16) * f32::from(h as u16);
+        let mut ui = Ui::default();
+        let mut view = Relay::new(params(), None);
+        let mut retained_renderer = SoftwareRenderer::new(w, h);
+        let mut retained_pm = Pixmap::new(w, h);
+        let mut full_pm = Pixmap::new(w, h);
+        let mut partial_tile_steps = 0usize;
+
+        let step = |label: &str,
+                    ui: &mut Ui,
+                    view: &mut Relay,
+                    input: Input,
+                    retained_renderer: &mut SoftwareRenderer,
+                    retained_pm: &mut Pixmap,
+                    full_pm: &mut Pixmap,
+                    partial_tile_steps: &mut usize| {
+            ui.begin_frame(
+                input,
+                morf::prelude::Size::new(w as f32, h as f32),
+                1.0 / 60.0,
+            );
+            let root = view.build(ui);
+            let frame = ui.end_frame(root);
+            retained_renderer.render_scene_scaled(frame.scene, 1.0, retained_pm);
+            let dmg_area: f32 = retained_renderer
+                .last_damage_rects()
+                .iter()
+                .map(|r| r.w * r.h)
+                .sum();
+            if !retained_renderer.last_damage_rects().is_empty() && dmg_area < full_area * 0.99 {
+                *partial_tile_steps += 1;
+            }
+            SoftwareRenderer::new(w, h).render_scene_scaled(frame.scene, 1.0, full_pm);
+            assert_rgba_exact(label, retained_pm.data(), full_pm.data(), w);
+        };
+
+        let click_id = |label: &str,
+                        id: &str,
+                        ui: &mut Ui,
+                        view: &mut Relay,
+                        retained_renderer: &mut SoftwareRenderer,
+                        retained_pm: &mut Pixmap,
+                        full_pm: &mut Pixmap,
+                        partial_tile_steps: &mut usize| {
+            let r = ui.rect(id).unwrap_or_else(|| panic!("{id} laid out"));
+            let at = Vec2::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+            for (suffix, down, pressed, released) in [
+                ("hover", false, None, None),
+                ("down", true, Some(Button::Primary), None),
+                ("up", false, None, Some(Button::Primary)),
+            ] {
+                step(
+                    &format!("{label}:{suffix}"),
+                    ui,
+                    view,
+                    PointerInput {
+                        pos: Some(at),
+                        down: Buttons {
+                            primary: down,
+                            ..Buttons::default()
+                        },
+                        pressed,
+                        released,
+                        ..PointerInput::default()
+                    }
+                    .into(),
+                    retained_renderer,
+                    retained_pm,
+                    full_pm,
+                    partial_tile_steps,
+                );
+            }
+            step(
+                &format!("{label}:post"),
+                ui,
+                view,
+                Input::default(),
+                retained_renderer,
+                retained_pm,
+                full_pm,
+                partial_tile_steps,
+            );
+        };
+
+        step(
+            "init",
+            &mut ui,
+            &mut view,
+            Input::default(),
+            &mut retained_renderer,
+            &mut retained_pm,
+            &mut full_pm,
+            &mut partial_tile_steps,
+        );
+        click_id(
+            "open-about",
+            "about",
+            &mut ui,
+            &mut view,
+            &mut retained_renderer,
+            &mut retained_pm,
+            &mut full_pm,
+            &mut partial_tile_steps,
+        );
+        assert!(view.local.about, "About panel opened");
+
+        if let Ok(dir) = std::env::var("RELAY_SNAP_DIR") {
+            let path = std::path::PathBuf::from(dir).join("relay-about-pixel-1x.png");
+            moose_test::save_png(&path, retained_pm.data(), w, h);
+        }
+
+        let notes_rect = ui.rect("notes").expect("notes laid out");
+        let notes_center = Vec2::new(
+            notes_rect.x + notes_rect.w / 2.0,
+            notes_rect.y + notes_rect.h / 2.0,
+        );
+        for (i, dy) in [24.0_f32, 32.0, 500.0, -32.0, -500.0]
+            .into_iter()
+            .enumerate()
+        {
+            step(
+                &format!("scroll-step-{i}"),
+                &mut ui,
+                &mut view,
+                Input {
+                    pointer: PointerInput {
+                        pos: Some(notes_center),
+                        ..PointerInput::default()
+                    },
+                    wheel: Vec2::new(0.0, dy),
+                    ..Input::default()
+                },
+                &mut retained_renderer,
+                &mut retained_pm,
+                &mut full_pm,
+                &mut partial_tile_steps,
+            );
+            step(
+                &format!("scroll-settle-{i}"),
+                &mut ui,
+                &mut view,
+                Input {
+                    pointer: PointerInput {
+                        pos: Some(notes_center),
+                        ..PointerInput::default()
+                    },
+                    ..Input::default()
+                },
+                &mut retained_renderer,
+                &mut retained_pm,
+                &mut full_pm,
+                &mut partial_tile_steps,
+            );
+        }
+
+        // Toggle Standard look while About is open, scroll, then close and reopen About.
+        click_id(
+            "style-standard",
+            "style:1",
+            &mut ui,
+            &mut view,
+            &mut retained_renderer,
+            &mut retained_pm,
+            &mut full_pm,
+            &mut partial_tile_steps,
+        );
+        if let Ok(dir) = std::env::var("RELAY_SNAP_DIR") {
+            let path = std::path::PathBuf::from(dir).join("relay-about-standard-1x.png");
+            moose_test::save_png(&path, retained_pm.data(), w, h);
+        }
+        step(
+            "standard-scroll-down",
+            &mut ui,
+            &mut view,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(notes_center),
+                    ..PointerInput::default()
+                },
+                wheel: Vec2::new(0.0, 32.0),
+                ..Input::default()
+            },
+            &mut retained_renderer,
+            &mut retained_pm,
+            &mut full_pm,
+            &mut partial_tile_steps,
+        );
+        click_id(
+            "close-about",
+            "about",
+            &mut ui,
+            &mut view,
+            &mut retained_renderer,
+            &mut retained_pm,
+            &mut full_pm,
+            &mut partial_tile_steps,
+        );
+        assert!(!view.local.about, "About panel closed");
+        click_id(
+            "reopen-about",
+            "about",
+            &mut ui,
+            &mut view,
+            &mut retained_renderer,
+            &mut retained_pm,
+            &mut full_pm,
+            &mut partial_tile_steps,
+        );
+        assert!(view.local.about, "About panel reopened");
+        assert!(
+            partial_tile_steps > 0,
+            "retained renderer must exercise partial-tile damage during About toggle/scroll"
+        );
+
+        // 2. Headless MorfEditor GPU path: FrameDamage::Tiles (retained) vs FrameDamage::Full.
+        let deterministic_params = || {
+            let p = params();
+            p.link.0.set_text(&p.link.0.room, "quiet-dusty-papaya");
+            p.link.0.set_text(&p.link.0.password, "hunter2");
+            p
+        };
+        let mut ed_tiled = MorfEditor::open(
+            ParentWindow::Headless,
+            SIZE.0,
+            SIZE.1,
+            1.0,
+            "RELAY-tiled",
+            Relay::new(deterministic_params(), None),
+        )
+        .expect("open tiled editor");
+        let mut ed_full = MorfEditor::open(
+            ParentWindow::Headless,
+            SIZE.0,
+            SIZE.1,
+            1.0,
+            "RELAY-full",
+            Relay::new(deterministic_params(), None),
+        )
+        .expect("open full editor");
+
+        if ed_tiled.gpu_backend() == moose_morf::GpuActiveBackend::Vulkan {
+            let full_px_area = u64::from(SIZE.0) * u64::from(SIZE.1);
+            ed_tiled.set_present_config(Some(moose_morf::PresentConfig::default()));
+            ed_full.set_present_config(Some(moose_morf::PresentConfig::default()));
+            assert!(ed_tiled.tick(1.0 / 60.0).expect("tiled init"));
+            assert!(ed_full.tick(1.0 / 60.0).expect("full init"));
+
+            let mut gpu_tiled_steps = 0usize;
+            let mut sync_and_compare =
+                |label: &str,
+                 events: &[moose_morf::NativeEvent],
+                 ed_tiled: &mut MorfEditor<Relay>,
+                 ed_full: &mut MorfEditor<Relay>| {
+                    for ev in events {
+                        ed_tiled.window_mut().push_event(ev.clone());
+                        ed_full.window_mut().push_event(ev.clone());
+                    }
+                    // Force FrameDamage::Full on ed_full while keeping ed_tiled retained (Tiles).
+                    ed_full.set_present_config(Some(moose_morf::PresentConfig::default()));
+                    let _ = ed_tiled.tick(1.0 / 60.0).expect("tiled tick");
+                    assert!(ed_full.tick(1.0 / 60.0).expect("full tick"));
+
+                    let r_tiled = ed_tiled.last_gpu_receipt().expect("tiled gpu receipt");
+                    let r_full = ed_full.last_gpu_receipt().expect("full gpu receipt");
+                    assert_eq!(
+                        r_full.damage_px, full_px_area,
+                        "{label}: oracle editor must submit FrameDamage::Full"
+                    );
+                    if r_tiled.damage_px > 0 && r_tiled.damage_px < full_px_area {
+                        gpu_tiled_steps += 1;
+                    }
+
+                    #[cfg(target_os = "linux")]
+                    {
+                        let tiled_fb = ed_tiled
+                            .gpu_presenter_mut()
+                            .vulkan_device_mut()
+                            .expect("tiled vulkan device")
+                            .read_target_linear()
+                            .expect("tiled readback");
+                        let full_fb = ed_full
+                            .gpu_presenter_mut()
+                            .vulkan_device_mut()
+                            .expect("full vulkan device")
+                            .read_target_linear()
+                            .expect("full readback");
+                        assert_eq!(tiled_fb.len(), full_fb.len(), "{label}: GPU fb len");
+                        if tiled_fb != full_fb {
+                            let (idx, (a, b)) = tiled_fb
+                                .iter()
+                                .zip(&full_fb)
+                                .enumerate()
+                                .find(|(_, (a, b))| a != b)
+                                .expect("GPU framebuffers differ");
+                            let (x, y) = (idx as u32 % SIZE.0, idx as u32 / SIZE.0);
+                            let diff_count = tiled_fb
+                                .iter()
+                                .zip(&full_fb)
+                                .filter(|(a, b)| a != b)
+                                .count();
+                            panic!(
+                                "{label}: GPU FrameDamage::Tiles diverged from FrameDamage::Full at \
+                             ({x}, {y}): tiled={a:?} full={b:?} ({diff_count} differing pixels)"
+                            );
+                        }
+                    }
+                };
+
+            let mods = moose_morf::NativeMods::default();
+            let scale = ed_tiled.driver().ui_scale() as f32;
+            let about_r = ed_tiled.driver().ui().rect("about").expect("about rect");
+            let (ax, ay) = (
+                (about_r.x + about_r.w / 2.0) * scale,
+                (about_r.y + about_r.h / 2.0) * scale,
+            );
+            // Open About panel.
+            sync_and_compare(
+                "gpu-open-about-down",
+                &[
+                    moose_morf::NativeEvent::PointerMove(ax, ay, mods),
+                    moose_morf::NativeEvent::PointerDown(1, ax, ay, mods),
+                ],
+                &mut ed_tiled,
+                &mut ed_full,
+            );
+            sync_and_compare(
+                "gpu-open-about-up",
+                &[moose_morf::NativeEvent::PointerUp(1, ax, ay, mods)],
+                &mut ed_tiled,
+                &mut ed_full,
+            );
+            assert!(ed_tiled.driver().view().local.about);
+
+            // Hover notes and step scroll down and back up.
+            let notes_r = ed_tiled.driver().ui().rect("notes").expect("notes rect");
+            let (nx, ny) = (
+                (notes_r.x + notes_r.w / 2.0) * scale,
+                (notes_r.y + notes_r.h / 2.0) * scale,
+            );
+            sync_and_compare(
+                "gpu-notes-hover",
+                &[moose_morf::NativeEvent::PointerMove(nx, ny, mods)],
+                &mut ed_tiled,
+                &mut ed_full,
+            );
+            for (step_name, wheel_y) in
+                [("gpu-scroll-down-1", -1.0_f32), ("gpu-scroll-down-2", -1.0)]
+            {
+                sync_and_compare(
+                    step_name,
+                    &[moose_morf::NativeEvent::Wheel(0.0, wheel_y, mods)],
+                    &mut ed_tiled,
+                    &mut ed_full,
+                );
+            }
+            assert!(
+                ed_tiled.driver().ui().scroll_y("notes") > 0.0,
+                "GPU wheel down must scroll wrapped changelog notes"
+            );
+            for (step_name, wheel_y) in [("gpu-scroll-up-1", 1.0_f32), ("gpu-scroll-up-2", 1.0)] {
+                sync_and_compare(
+                    step_name,
+                    &[moose_morf::NativeEvent::Wheel(0.0, wheel_y, mods)],
+                    &mut ed_tiled,
+                    &mut ed_full,
+                );
+            }
+            assert!(
+                ed_tiled.driver().ui().scroll_y("notes").abs() < 1e-3,
+                "GPU wheel up must return changelog scroll to 0"
+            );
+
+            // Close About panel back to main view.
+            sync_and_compare(
+                "gpu-close-about-down",
+                &[
+                    moose_morf::NativeEvent::PointerMove(ax, ay, mods),
+                    moose_morf::NativeEvent::PointerDown(1, ax, ay, mods),
+                ],
+                &mut ed_tiled,
+                &mut ed_full,
+            );
+            sync_and_compare(
+                "gpu-close-about-up",
+                &[moose_morf::NativeEvent::PointerUp(1, ax, ay, mods)],
+                &mut ed_tiled,
+                &mut ed_full,
+            );
+            assert!(!ed_tiled.driver().view().local.about);
+            assert!(
+                gpu_tiled_steps > 0,
+                "GPU test must exercise FrameDamage::Tiles on incremental About/scroll frames"
+            );
+        }
+
+        ed_tiled.close();
+        ed_full.close();
     }
 }

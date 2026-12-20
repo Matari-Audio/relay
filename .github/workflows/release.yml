@@ -31,6 +31,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Official RELAY builds report crashes, hangs and errors to Matari support
+  # (respecting user opt-out in moose-core). Self-built copies stay silent.
+  MOOSE_DEFAULT_DIAGNOSTICS_ENDPOINT: https://matari-audio.com/api/support/mui
 
 jobs:
   # Standard GitHub-hosted runners are free for this public repository.
