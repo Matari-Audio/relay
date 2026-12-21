@@ -98,15 +98,23 @@ pub(crate) fn fit_editor_size(w: u32, h: u32) -> (u32, u32) {
 }
 
 impl RelayParams {
-    /// Restores the saved editor logical size, fitted to RELAY's aspect ratio
-    /// and clamped to `[MIN_SIZE, MAX_SIZE]`.
+    /// Returns a project-saved editor size if present and valid, fitted to
+    /// RELAY's aspect ratio and clamped to `[MIN_SIZE, MAX_SIZE]`.
     #[must_use]
-    pub(crate) fn saved_editor_size(&self) -> (u32, u32) {
-        let s = self.editor_size.read().unwrap();
+    pub(crate) fn saved_editor_size_override(&self) -> Option<(u32, u32)> {
+        let s = self.editor_size.read().unwrap_or_else(|e| e.into_inner());
         s.split_once('x')
             .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
             .filter(|&(w, h)| w > 0 && h > 0)
-            .map_or(ui::SIZE, |(w, h)| fit_editor_size(w, h))
+            .map(|(w, h)| fit_editor_size(w, h))
+    }
+
+    /// Restores the saved editor logical size, fitted to RELAY's aspect ratio
+    /// and clamped to `[MIN_SIZE, MAX_SIZE]`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn saved_editor_size(&self) -> (u32, u32) {
+        self.saved_editor_size_override().unwrap_or(ui::SIZE)
     }
 }
 

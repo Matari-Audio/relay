@@ -89,6 +89,8 @@ mod tests {
             );
         }
         assert_eq!(std.color, px.color);
+        assert_eq!(std.size, px.size);
+        assert!(std.size.line >= std.size.icon);
         assert_ne!(
             std.fonts.head.as_ref().map(|f| f.family.clone()),
             px.fonts.head.as_ref().map(|f| f.family.clone())
