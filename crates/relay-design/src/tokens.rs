@@ -3,9 +3,7 @@
 //! geometry. The only file in RELAY that holds raw values.
 
 use morf::prelude::{Color, Font};
-use morf_kit::{
-    Faces, Motion, Palette, Radii, Shape, Sizes, Space, Strokes, Tokens, Tone, TypeScale,
-};
+use morf_kit::{Faces, Palette, Radii, Shape, Sizes, Strokes, Tokens, Tone, TypeScale};
 
 const SEMIBOLD: &[u8] = include_bytes!("../../../plugin/assets/barlow-600.ttf");
 const BOLD: &[u8] = include_bytes!("../../../plugin/assets/barlow-700.ttf");
@@ -96,6 +94,19 @@ impl Design {
             load("Departure Mono", DEPARTURE),
             load("Material Symbols Outlined", ICONS),
         );
+        let base = Tokens::studio();
+        let size = Sizes {
+            line: 14.0,
+            control: 24.0,
+            rail: 13.5,
+            thumb: 3.0,
+            icon: 14.0,
+            ..Sizes::derive(&base.text, &base.space)
+        };
+        let stroke = Strokes {
+            bold: 2.3,
+            ..base.stroke
+        };
         let look = |fonts: Faces, pixel: bool| {
             let text = if pixel {
                 TypeScale {
@@ -120,30 +131,14 @@ impl Design {
                 panel: corner,
                 pill: corner,
             };
-            let stroke = Strokes {
-                hairline: 1.0,
-                regular: 1.5,
-                bold: 2.3,
-            };
             Tokens {
                 color: palette(),
                 text,
-                space: Space::on(8.0),
+                space: base.space,
                 radius,
                 stroke,
-                motion: Motion {
-                    hover_s: 0.12,
-                    ease: morf::motion::Ease::OutCubic,
-                },
-                size: Sizes {
-                    line: 14.0,
-                    control: 24.0,
-                    knob: 48.0,
-                    rail: 13.5,
-                    thumb: 3.0,
-                    dot: 6.0,
-                    icon: 14.0,
-                },
+                motion: base.motion,
+                size,
                 fonts,
                 chrome: morf_kit::Chrome::for_family(morf_kit::Family::Studio, radius, stroke),
             }

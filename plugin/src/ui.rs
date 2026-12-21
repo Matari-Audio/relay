@@ -1,6 +1,6 @@
 //! RELAY's editor, on morf-next v5: room and password fields, the connect
 //! switch, status, IN/OUT meters with gain faders, return-source strips and
-//! the about panel.
+//! the unified shell overlay (About, Settings, Diagnostics).
 //!
 //! Event-driven: the editor thread sleeps until OS input, or a wake from the
 //! audio thread (`TypedBridge<P>`: param moved or peak above meter floor) or
@@ -9,21 +9,29 @@
 //! to settle) frames pace to the monitor's refresh rate; otherwise 0 Hz idle.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use moose_core::editor::{Editor, PluginContext};
-use moose_morf::kit::{append_plugin_utm, open_url};
+use moose_morf::kit::{append_plugin_utm, open_url, sync_diagnostics_setting};
 use moose_morf::{Params, PluginEditor};
-use morf::prelude::{Align, El, HostBounds, Justify, Len, ResizePolicy, Ui, col, row, spacer};
+use morf::prelude::{
+    A11y, Align, El, HostBounds, Justify, Len, ResizePolicy, Ui, col, row, spacer, stack,
+};
 use morf_kit::{
-    Bind, Face, Ranged, Tokens, Tone, Type, activated, dot, flip, ink_text, label, panel,
-    vertical_label,
+    Bind, Face, Ranged, Tokens, Tone, Type, activated, dot, flip, ink_text, label, vertical_label,
 };
 use morf_kit_controls::{FaderStyle, Variant, button, fader, icon_button, segmented, stepped};
 use morf_kit_data::{Ballistics, db_scale, meter, peak_readout, stereo, stereo_w};
 use morf_kit_entry::{EntryOpts, entry, field};
+use morf_kit_overlay::clamped_modal_bounds;
+use morf_kit_shell::{
+    AboutState, ActivityItem, ActivitySeverity, BuildInfo, DiagnosticsAction, DiagnosticsMetrics,
+    DiagnosticsSpec, DiagnosticsState, PluginShellOverlay, ReportTarget, ShellModal,
+    diagnostics_opt_out_row, diagnostics_panel, modal_card, parse_changelog,
+};
 use relay_core::{Net, Peak, Shared};
 use relay_design::Design;
 use relay_design::icon::{
@@ -74,9 +82,11 @@ fn link_state(shared: &Shared, standard: bool) -> String {
 }
 
 /// What only the editor remembers.
-#[derive(Default)]
 struct Local {
-    about: bool,
+    shell: PluginShellOverlay,
+    about_state: AboutState,
+    diag_state: DiagnosticsState,
+    diagnostics_enabled: bool,
     mic_panel: bool,
     show_password: bool,
     show_address: bool,
@@ -84,6 +94,23 @@ struct Local {
     /// The status is live: the mark ripples.
     live: bool,
     mic_scroll: usize,
+}
+
+impl Default for Local {
+    fn default() -> Self {
+        Self {
+            shell: PluginShellOverlay::new(),
+            about_state: AboutState::default(),
+            diag_state: DiagnosticsState::default(),
+            diagnostics_enabled: sync_diagnostics_setting(None),
+            mic_panel: false,
+            show_password: false,
+            show_address: false,
+            copied: None,
+            live: false,
+            mic_scroll: 0,
+        }
+    }
 }
 
 /// The editor's view: host state it reads plus what only it remembers.
@@ -170,6 +197,8 @@ impl morf::host::View for Relay {
             || self.room_edit.is_some()
             || self.password_edit.is_some()
             || self.local.copied.is_some()
+            || self.local.about_state.is_copied()
+            || self.local.diag_state.is_copied()
             || rails.any(Ballistics::animating)
     }
 
@@ -221,8 +250,8 @@ fn settled(edit: &mut Option<Instant>, changed: bool, enter: bool, now: Instant)
 
 fn build(ui: &mut Ui, v: &mut Relay) -> El {
     let pixel = !*v.params.standard_ui.read().unwrap();
-    let design = v.design.clone();
-    let t = design.get(pixel);
+    let t = v.design.get(pixel).clone();
+    let t = &t;
     if let Some(font) = relay_design::default_font(t) {
         ui.set_default_font(font);
     }
@@ -399,15 +428,22 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         _ => (Tone::Ink, "Searching".into()),
     };
 
-    // The mark and wordmark open the about panel.
+    // The mark and wordmark open the unified shell overlay (About / Settings / Diagnostics).
     if activated(ui, "about") {
-        (v.local.about, v.local.mic_panel) = (!v.local.about, false);
+        v.local.shell.toggle(ShellModal::About);
+        if v.local.shell.is_open() {
+            v.local.mic_panel = false;
+            v.local.diagnostics_enabled = sync_diagnostics_setting(None);
+        }
     }
     v.local.live = lit == Tone::Accent;
     let sources = shared.talkers.lock().unwrap().len();
     let talk = if picked == 1 {
         if activated(ui, "mics") {
-            (v.local.mic_panel, v.local.about) = (!v.local.mic_panel, false);
+            v.local.mic_panel = !v.local.mic_panel;
+            if v.local.mic_panel {
+                v.local.shell.close();
+            }
         }
         let lit = sources > 0 || v.local.mic_panel;
         let count = either(sources > 0, sources.to_string(), String::new());
@@ -425,22 +461,13 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     let mark = relay_design::mark(t, v.born.elapsed().as_secs_f32(), v.local.live, pixel);
     let wordmark = ink_text(t, "RELAY", Type::Title, Face::Brand, t.tone(Tone::Ink));
     let brand = row([mark, wordmark]).gap(t.space.xs).align(Align::Center);
-    let brand = button(ui, t, "about", "RELAY changelog and settings")
+    let brand = button(ui, t, "about", "RELAY changelog, settings, and diagnostics")
         .content(brand)
         .variant(Variant::Ghost)
         .inline()
         .el();
 
-    let body = if v.local.about {
-        #[cfg(test)]
-        let changelog = v
-            .changelog_override
-            .as_deref()
-            .unwrap_or(include_str!("../../CHANGELOG.md"));
-        #[cfg(not(test))]
-        let changelog = include_str!("../../CHANGELOG.md");
-        about(ui, t, &v.params.standard_ui, changelog)
-    } else if picked == 1 && v.local.mic_panel {
+    let body = if picked == 1 && v.local.mic_panel {
         microphones(ui, t, v)
     } else {
         let status = row([
@@ -473,13 +500,19 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     if picked != 1 {
         v.local.copied = None;
     }
-    row([left.basis(0.0).grow(1.0).clip(), meters])
+    let base = row([left.basis(0.0).grow(1.0).clip(), meters])
         .gap(t.space.m)
         .pad(t.space.s)
         .align(Align::Stretch)
         .fill(t.tone(Tone::Canvas))
         .w(Len::Fill)
-        .h(Len::Fill)
+        .h(Len::Fill);
+
+    if let Some(overlay) = build_shell_overlay(ui, t, v, &shared) {
+        stack([base, overlay]).full()
+    } else {
+        base
+    }
 }
 
 /// One narrow channel per return source, mixed on the network thread.
@@ -730,30 +763,240 @@ fn meter_icon_toggle(
         (true, false) => (Variant::Outline, active_tone, Tone::Hairline),
         (false, _) => (Variant::Outline, Tone::Dim, Tone::Hairline),
     };
-    let el = button(ui, t, id, name)
+    let focused = ui.focus_visible(id);
+    let mut el = button(ui, t, id, name)
         .icon(glyph)
         .variant(variant)
         .tone(tone)
         .inline()
         .role("switch")
         .el()
-        .w(width)
-        .stroke(t.tone(border), t.stroke.hairline);
-    if variant == Variant::Solid {
-        el
-    } else {
-        el.fill(t.tone(Tone::Field))
+        .w(width);
+    if !focused {
+        el = el.stroke(t.tone(border), t.stroke.hairline);
     }
+    if variant != Variant::Solid {
+        el = el.fill(t.tone(Tone::Field));
+    }
+    el
 }
 
-/// Changelog and the editor's saved appearance preference.
-fn about(ui: &mut Ui, t: &Tokens, standard_ui: &RwLock<bool>, changelog: &str) -> El {
-    const FULL: &str = "https://github.com/Matari-Audio/relay/blob/main/CHANGELOG.md";
-    let lines: Vec<String> = morf_kit_shell::about::parse_changelog(changelog)
+/// Builds the active `PluginShellOverlay` modal (`About`, `Settings`, or `Diagnostics`),
+/// sized with `morf_kit_overlay::clamped_modal_bounds` for RELAY's compact canvas.
+fn build_shell_overlay(ui: &mut Ui, t: &Tokens, v: &mut Relay, shared: &Arc<Shared>) -> Option<El> {
+    let vp = ui.viewport().resolve().layout_size;
+    let (max_w, max_h) = clamped_modal_bounds(
+        (vp.w, vp.h),
+        (DESIGN_SIZE.0 as f32, DESIGN_SIZE.1 as f32),
+        (t.space.xl, t.space.xl),
+        t.space.l,
+    );
+    let mut next_modal = v.local.shell.active();
+    let mut shell = v.local.shell;
+    let overlay = shell.render_with(ui, t, true, |ui, active| {
+        let close = button(ui, t, "shell.close", "Close")
+            .label("Close")
+            .variant(Variant::Soft)
+            .ty(Type::Caption)
+            .inline();
+        let keep_open = !close.clicked();
+        let (nav_row, picked) = shell_tabs(ui, t, active);
+        if let Some(modal) = picked {
+            next_modal = modal;
+            if matches!(modal, ShellModal::Settings | ShellModal::Diagnostics) {
+                v.local.diagnostics_enabled = sync_diagnostics_setting(None);
+            }
+        }
+        let (title, body) = match active {
+            ShellModal::About => {
+                #[cfg(test)]
+                let notes = match v.changelog_override.as_deref() {
+                    Some(md) => std::borrow::Cow::Owned(latest_changelog_lines(md)),
+                    None => std::borrow::Cow::Borrowed(default_changelog_lines()),
+                };
+                #[cfg(test)]
+                let notes: &[String] = &notes;
+                #[cfg(not(test))]
+                let notes: &[String] = default_changelog_lines();
+                (
+                    "About",
+                    about_body(ui, t, &mut v.local.about_state, nav_row, notes),
+                )
+            }
+            ShellModal::Settings => (
+                "Settings",
+                settings_body(ui, t, &v.params, &mut v.local.diagnostics_enabled, nav_row),
+            ),
+            ShellModal::Diagnostics => (
+                "Diagnostics",
+                diagnostics_body(
+                    ui,
+                    t,
+                    shared,
+                    v.local.diagnostics_enabled,
+                    &mut v.local.diag_state,
+                    nav_row,
+                ),
+            ),
+            ShellModal::None | ShellModal::License => ("", spacer()),
+        };
+        let card = modal_card(
+            t,
+            "shell.modal",
+            title,
+            Some(close.el()),
+            body,
+            max_w,
+            max_h,
+        );
+        (card, None, keep_open)
+    });
+    if shell.is_open() && next_modal != shell.active() {
+        shell.open(next_modal);
+    }
+    v.local.shell = shell;
+    overlay
+}
+
+fn default_prefs_path() -> Option<PathBuf> {
+    moose_core::prefs::user_config_dir()
+        .map(|d| d.join("Matari Audio").join("RELAY").join("prefs.txt"))
+}
+
+fn prefs_has_editor_size(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| {
+        let (mut width, mut height) = (None, None);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let Ok(value) = v.trim().parse::<f64>() else {
+                continue;
+            };
+            if !value.is_finite() {
+                continue;
+            }
+            match k.trim() {
+                "editor_width" => width = Some(value),
+                "editor_height" => height = Some(value),
+                _ => {}
+            }
+        }
+        width.is_some_and(|w| w > 0.0) && height.is_some_and(|h| h > 0.0)
+    })
+}
+
+fn shell_tabs(ui: &mut Ui, t: &Tokens, active: ShellModal) -> (El, Option<ShellModal>) {
+    let mut picked = None;
+    let items = [
+        (ShellModal::About, "shell.tab.about", "About"),
+        (ShellModal::Settings, "shell.tab.settings", "Settings"),
+        (
+            ShellModal::Diagnostics,
+            "shell.tab.diagnostics",
+            "Diagnostics",
+        ),
+    ];
+    let mut els = Vec::with_capacity(items.len());
+    for (modal, id, name) in items {
+        let selected = active == modal;
+        let tone = either(selected, Tone::Accent, Tone::Dim);
+        let btn = button(ui, t, id, name)
+            .content(ink_text(t, name, Type::Caption, Face::Body, t.tone(tone)))
+            .variant(Variant::Ghost)
+            .tone(tone)
+            .inline()
+            .role("tab");
+        if btn.clicked() {
+            picked = Some(modal);
+        }
+        els.push(
+            btn.el()
+                .a11y(A11y::new(name, "tab").value(either(selected, "selected", ""))),
+        );
+    }
+    (row(els).gap(t.space.s).align(Align::Center), picked)
+}
+
+fn latest_changelog_lines(changelog: &str) -> Vec<String> {
+    parse_changelog(changelog)
         .into_iter()
         .next()
         .map(|r| r.lines)
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn default_changelog_lines() -> &'static [String] {
+    static LINES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LINES.get_or_init(|| latest_changelog_lines(include_str!("../../CHANGELOG.md")))
+}
+
+/// Compact About view: single-line tab/meta strip over the scrollable changelog notes.
+fn about_body(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut AboutState,
+    nav_row: El,
+    lines: &[String],
+) -> El {
+    const FULL: &str = "https://github.com/Matari-Audio/relay/blob/main/CHANGELOG.md";
+    let copy_label = either(state.is_copied(), "Copied", "Copy");
+    let copy_tone = either(state.is_copied(), Tone::Accent, Tone::Ink);
+    let copy = button(ui, t, "about.copy", "Copy version info")
+        .content(ink_text(
+            t,
+            copy_label,
+            Type::Caption,
+            Face::Body,
+            t.tone(copy_tone),
+        ))
+        .variant(Variant::Ghost)
+        .tone(copy_tone)
+        .inline();
+    if copy.clicked() {
+        let build = BuildInfo {
+            app_name: "RELAY".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            revision: option_env!("MOOSE_BUILD_GIT_SHA").map(str::to_owned),
+            target: Some(format!(
+                "{}-{}",
+                std::env::consts::ARCH,
+                std::env::consts::OS
+            )),
+            formats: Some("CLAP · VST3 · AU".to_owned()),
+            ..BuildInfo::default()
+        };
+        ui.set_clipboard(build.format_version_info());
+        state.mark_copied();
+    }
+    let full = button(ui, t, "changelog", "Open the full changelog")
+        .content(ink_text(
+            t,
+            "Changelog",
+            Type::Caption,
+            Face::Body,
+            t.tone(Tone::Accent),
+        ))
+        .variant(Variant::Ghost)
+        .tone(Tone::Accent)
+        .inline()
+        .role("link");
+    if full.clicked() {
+        open_url(FULL);
+    }
+    let version = label(t, format!("v{}", env!("CARGO_PKG_VERSION")))
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(Tone::Dim)
+        .el();
+    let bar = row([nav_row, spacer(), version, copy.el(), full.el()])
+        .gap(t.space.s)
+        .align(Align::Center);
+
     let notes = lines.iter().enumerate().map(|(i, l)| {
         label(t, format!("·  {l}"))
             .ty(Type::Caption)
@@ -764,32 +1007,7 @@ fn about(ui: &mut Ui, t: &Tokens, standard_ui: &RwLock<bool>, changelog: &str) -
             .min_w(0.0)
             .id(format!("note-{i}"))
     });
-    let full = button(ui, t, "changelog", "Open the full changelog")
-        .label("Full changelog")
-        .variant(Variant::Ghost)
-        .tone(Tone::Accent)
-        .ty(Type::Caption)
-        .inline()
-        .role("link");
-    if full.clicked() {
-        open_url(FULL);
-    }
-    let mut style = usize::from(*standard_ui.read().unwrap());
-    let appearance =
-        segmented(ui, t, "style", &mut style, &["Pixel", "Standard"]).idle(Tone::Canvas, Tone::Ink);
-    if appearance.changed() {
-        *standard_ui.write().unwrap() = style == 1;
-    }
-    let version = label(t, format!("Version {}", env!("CARGO_PKG_VERSION"))).el();
-    let choices = row([
-        label(t, "Appearance")
-            .ty(Type::Caption)
-            .tone(Tone::Dim)
-            .el(),
-        spacer(),
-        appearance.el(),
-    ]);
-    // Scrolls smoothly by pixels when wrapped notes outgrow the viewport; the link stays below.
+    // Scrolls smoothly by pixels when wrapped notes outgrow the viewport.
     // Right padding clears the overlay scrollbar gutter so wrapped lines never collide with it.
     let notes = col(notes)
         .gap(t.space.hair)
@@ -801,26 +1019,122 @@ fn about(ui: &mut Ui, t: &Tokens, standard_ui: &RwLock<bool>, changelog: &str) -
         .min_h(0.0)
         .basis(0.0)
         .grow(1.0);
-    panel(
-        t,
-        Tone::Field,
-        [
-            version,
-            choices.gap(t.space.xxs).align(Align::Center),
-            notes,
-            full.el(),
-        ],
-    )
-    .min_w(0.0)
-    .min_h(0.0)
-    .basis(0.0)
-    .grow(1.0)
+
+    col([bar, notes])
+        .gap(t.space.xs)
+        .align(Align::Stretch)
+        .min_w(0.0)
+        .min_h(0.0)
+        .basis(0.0)
+        .grow(1.0)
+}
+
+/// Settings view: saved appearance preference and canonical cross-dylib diagnostics opt-out row.
+fn settings_body(
+    ui: &mut Ui,
+    t: &Tokens,
+    params: &RelayParams,
+    diagnostics_enabled: &mut bool,
+    nav_row: El,
+) -> El {
+    let mut style = usize::from(*params.standard_ui.read().unwrap_or_else(|e| e.into_inner()));
+    let appearance =
+        segmented(ui, t, "style", &mut style, &["Pixel", "Standard"]).idle(Tone::Canvas, Tone::Ink);
+    if appearance.changed() {
+        *params
+            .standard_ui
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = style == 1;
+    }
+    let choices = row([
+        label(t, "Appearance").ty(Type::Body).tone(Tone::Ink).el(),
+        spacer(),
+        appearance.el(),
+    ])
+    .gap(t.space.m)
+    .align(Align::Center)
+    .min_h(t.size.control);
+
+    let (diag_row, diag_toggled) =
+        diagnostics_opt_out_row(ui, t, "settings.common.diagnostics", diagnostics_enabled);
+    *diagnostics_enabled = sync_diagnostics_setting(diag_toggled);
+
+    col([nav_row, choices, diag_row])
+        .gap(t.space.xxs)
+        .align(Align::Stretch)
+        .min_w(0.0)
+        .min_h(0.0)
+        .basis(0.0)
+        .grow(1.0)
+}
+
+/// Diagnostics view backed by `morf_kit_shell::diagnostics_panel`.
+fn diagnostics_body(
+    ui: &mut Ui,
+    t: &Tokens,
+    shared: &Shared,
+    diagnostics_enabled: bool,
+    state: &mut DiagnosticsState,
+    nav_row: El,
+) -> El {
+    let net = shared.net();
+    let role = either(shared.hosting.load(Relaxed), "Host", "Member");
+    let peers = shared.peers.load(Relaxed);
+    let rate = shared.rate.load(Relaxed);
+    let latency = shared.latency.load(Relaxed);
+    let bitrate_kbps = shared.bitrate.load(Relaxed) / 1000;
+    let diag_state = either(diagnostics_enabled, "on", "off");
+    let sys_info = format!(
+        "RELAY {} | {}-{} | role={role} net={net:?} peers={peers} rate={rate}Hz bitrate={bitrate_kbps}kbps latency={latency}f | diagnostics={diag_state}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    );
+    let severity = match net {
+        Net::Taken | Net::Denied => ActivitySeverity::Error,
+        Net::Offline | Net::RateMismatch => ActivitySeverity::Warning,
+        Net::Idle | Net::Waiting | Net::Lan | Net::Internet => ActivitySeverity::Info,
+    };
+    let activity = [ActivityItem {
+        timestamp: "link".to_owned(),
+        severity,
+        message: format!(
+            "{role} · {net:?} · {peers} peer(s) · {bitrate_kbps} kbps · diag {diag_state}"
+        ),
+    }];
+    let metrics = DiagnosticsMetrics::default();
+    let target = ReportTarget::GitHubIssue {
+        repo_url: "https://github.com/Matari-Audio/relay".to_owned(),
+        label: Some("Report issue".to_owned()),
+    };
+    let spec = DiagnosticsSpec {
+        id: "diag",
+        sys_info: &sys_info,
+        metrics: &metrics,
+        activity: &activity,
+        report_target: &target,
+    };
+    let out = diagnostics_panel(ui, t, state, &spec);
+    if let Some(DiagnosticsAction::OpenIssue { url, .. }) = out.action {
+        open_url(&url);
+    }
+    col([nav_row, out.el])
+        .gap(t.space.xxs)
+        .align(Align::Stretch)
+        .min_w(0.0)
+        .min_h(0.0)
+        .basis(0.0)
+        .grow(1.0)
 }
 
 /// The moose editor: one editor thread per open window. MOOSE 7.1's host
 /// `set_editor_waker`, the audio meter bridge, and the link thread all wake it.
 pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
-    let initial_size = params.saved_editor_size();
+    Box::new(build_editor(params, None))
+}
+
+fn build_editor(params: Arc<RelayParams>, prefs_path: Option<PathBuf>) -> PluginEditor {
+    let project_size = params.saved_editor_size_override();
     let save_params = Arc::clone(&params);
     let (shared, bridge) = (Arc::clone(&params.link.0), params.link.2.clone());
     let wake_slot: Arc<std::sync::Mutex<Option<moose_morf::WakeHandle>>> = Arc::default();
@@ -837,29 +1151,45 @@ pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
         *view_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
         Relay::new(Arc::clone(&params), Some(ctx))
     };
-    Box::new(
-        PluginEditor::from_bounds("RELAY", HOST_BOUNDS, view)
-            .with_initial_size(initial_size.0, initial_size.1)
-            .on_close_size(move |(w, h)| {
-                let (w, h) = crate::fit_editor_size(w, h);
-                *save_params.editor_size.write().unwrap() = format!("{w}x{h}");
-            })
-            .on_wake(move |wake| {
-                *wake_slot.lock().unwrap_or_else(|e| e.into_inner()) = wake.clone();
-                match &wake {
-                    Some(wake) => bridge.attach_wake(wake.clone()),
-                    None => {
-                        bridge.cancel_active_edits();
-                        if let Some(ctx) = ctx_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-                        {
-                            ctx.set_editor_waker(None);
-                        }
+    let ed = PluginEditor::from_bounds("RELAY", HOST_BOUNDS, view);
+    let (ed, has_prefs) = match prefs_path {
+        Some(path) => {
+            let has = prefs_has_editor_size(&path);
+            (ed.with_persisted_size_at(path), has)
+        }
+        None => {
+            let has = default_prefs_path().is_some_and(|p| prefs_has_editor_size(&p));
+            (ed.with_persisted_size("Matari Audio", "RELAY"), has)
+        }
+    };
+    let ed = ed
+        .on_close_size(move |(w, h)| {
+            *save_params
+                .editor_size
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = format!("{w}x{h}");
+        })
+        .on_wake(move |wake| {
+            *wake_slot.lock().unwrap_or_else(|e| e.into_inner()) = wake.clone();
+            match &wake {
+                Some(wake) => bridge.attach_wake(wake.clone()),
+                None => {
+                    bridge.cancel_active_edits();
+                    if let Some(ctx) = ctx_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        ctx.set_editor_waker(None);
                     }
                 }
-                let hook = wake.map(|w| Box::new(move || w.wake()) as Box<dyn Fn() + Send + Sync>);
-                *shared.ui_wake.lock().unwrap_or_else(|e| e.into_inner()) = hook;
-            }),
-    )
+            }
+            let hook = wake.map(|w| Box::new(move || w.wake()) as Box<dyn Fn() + Send + Sync>);
+            *shared.ui_wake.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+        });
+    if let Some((w, h)) = project_size {
+        ed.with_initial_size(w, h)
+    } else if !has_prefs {
+        ed.with_initial_size(SIZE.0, SIZE.1)
+    } else {
+        ed
+    }
 }
 
 #[cfg(test)]
@@ -1090,14 +1420,19 @@ mod tests {
     #[test]
     fn drag_to_scale_zooms_proportionally_and_preserves_hit_testing() {
         let p = params();
-        let ed_box = editor(Arc::clone(&p));
+        let isolated_prefs = std::env::temp_dir().join(format!(
+            "relay-drag-scale-absent-prefs-{}-{}.txt",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let ed_box = build_editor(Arc::clone(&p), Some(isolated_prefs.clone()));
         assert_eq!(ed_box.size(), SIZE);
         assert_eq!(ed_box.aspect_ratio(), HOST_BOUNDS.effective_aspect_ratio());
         assert_eq!(ed_box.min_size(), MIN_SIZE);
         assert_eq!(ed_box.max_size(), MAX_SIZE);
 
         *p.editor_size.write().unwrap() = "880x312".into();
-        let restored_ed = editor(Arc::clone(&p));
+        let restored_ed = build_editor(Arc::clone(&p), Some(isolated_prefs));
         assert_eq!(restored_ed.size(), (880, 312));
         *p.editor_size.write().unwrap() = String::new();
 
@@ -1568,7 +1903,10 @@ mod tests {
             &mut full_pm,
             &mut partial_tile_steps,
         );
-        assert!(view.local.about, "About panel opened");
+        assert!(
+            view.local.shell.active() == ShellModal::About,
+            "About panel opened"
+        );
 
         if let Ok(dir) = std::env::var("RELAY_SNAP_DIR") {
             let path = std::path::PathBuf::from(dir).join("relay-about-pixel-1x.png");
@@ -1619,10 +1957,54 @@ mod tests {
             );
         }
 
-        // Toggle Standard look while About is open, scroll, then close and reopen About.
+        // Switch to Settings, toggle Standard look, save snapshots, switch to Diagnostics, then back to About.
+        click_id(
+            "tab-settings",
+            "shell.tab.settings",
+            &mut ui,
+            &mut view,
+            &mut retained_renderer,
+            &mut retained_pm,
+            &mut full_pm,
+            &mut partial_tile_steps,
+        );
+        assert_eq!(view.local.shell.active(), ShellModal::Settings);
+        if let Ok(dir) = std::env::var("RELAY_SNAP_DIR") {
+            let path = std::path::PathBuf::from(dir).join("relay-settings-pixel-1x.png");
+            moose_test::save_png(&path, retained_pm.data(), w, h);
+        }
         click_id(
             "style-standard",
             "style:1",
+            &mut ui,
+            &mut view,
+            &mut retained_renderer,
+            &mut retained_pm,
+            &mut full_pm,
+            &mut partial_tile_steps,
+        );
+        if let Ok(dir) = std::env::var("RELAY_SNAP_DIR") {
+            let path = std::path::PathBuf::from(dir).join("relay-settings-standard-1x.png");
+            moose_test::save_png(&path, retained_pm.data(), w, h);
+        }
+        click_id(
+            "tab-diagnostics",
+            "shell.tab.diagnostics",
+            &mut ui,
+            &mut view,
+            &mut retained_renderer,
+            &mut retained_pm,
+            &mut full_pm,
+            &mut partial_tile_steps,
+        );
+        assert_eq!(view.local.shell.active(), ShellModal::Diagnostics);
+        if let Ok(dir) = std::env::var("RELAY_SNAP_DIR") {
+            let path = std::path::PathBuf::from(dir).join("relay-diagnostics-standard-1x.png");
+            moose_test::save_png(&path, retained_pm.data(), w, h);
+        }
+        click_id(
+            "tab-about-standard",
+            "shell.tab.about",
             &mut ui,
             &mut view,
             &mut retained_renderer,
@@ -1653,7 +2035,7 @@ mod tests {
         );
         click_id(
             "close-about",
-            "about",
+            "shell.close",
             &mut ui,
             &mut view,
             &mut retained_renderer,
@@ -1661,7 +2043,11 @@ mod tests {
             &mut full_pm,
             &mut partial_tile_steps,
         );
-        assert!(!view.local.about, "About panel closed");
+        assert_eq!(
+            view.local.shell.active(),
+            ShellModal::None,
+            "About modal closed"
+        );
         click_id(
             "reopen-about",
             "about",
@@ -1672,7 +2058,11 @@ mod tests {
             &mut full_pm,
             &mut partial_tile_steps,
         );
-        assert!(view.local.about, "About panel reopened");
+        assert_eq!(
+            view.local.shell.active(),
+            ShellModal::About,
+            "About modal reopened"
+        );
         assert!(
             partial_tile_steps > 0,
             "retained renderer must exercise partial-tile damage during About toggle/scroll"
@@ -1795,7 +2185,10 @@ mod tests {
                 &mut ed_tiled,
                 &mut ed_full,
             );
-            assert!(ed_tiled.driver().view().local.about);
+            assert_eq!(
+                ed_tiled.driver().view().local.shell.active(),
+                ShellModal::About
+            );
 
             // Hover notes and step scroll down and back up.
             let notes_r = ed_tiled.driver().ui().rect("notes").expect("notes rect");
@@ -1836,23 +2229,35 @@ mod tests {
                 "GPU wheel up must return changelog scroll to 0"
             );
 
-            // Close About panel back to main view.
+            // Close About modal via Close button back to main view.
+            let close_r = ed_tiled
+                .driver()
+                .ui()
+                .rect("shell.close")
+                .expect("shell.close rect");
+            let (cx, cy) = (
+                (close_r.x + close_r.w / 2.0) * scale,
+                (close_r.y + close_r.h / 2.0) * scale,
+            );
             sync_and_compare(
                 "gpu-close-about-down",
                 &[
-                    moose_morf::NativeEvent::PointerMove(ax, ay, mods),
-                    moose_morf::NativeEvent::PointerDown(1, ax, ay, mods),
+                    moose_morf::NativeEvent::PointerMove(cx, cy, mods),
+                    moose_morf::NativeEvent::PointerDown(1, cx, cy, mods),
                 ],
                 &mut ed_tiled,
                 &mut ed_full,
             );
             sync_and_compare(
                 "gpu-close-about-up",
-                &[moose_morf::NativeEvent::PointerUp(1, ax, ay, mods)],
+                &[moose_morf::NativeEvent::PointerUp(1, cx, cy, mods)],
                 &mut ed_tiled,
                 &mut ed_full,
             );
-            assert!(!ed_tiled.driver().view().local.about);
+            assert_eq!(
+                ed_tiled.driver().view().local.shell.active(),
+                ShellModal::None
+            );
             assert!(
                 gpu_tiled_steps > 0,
                 "GPU test must exercise FrameDamage::Tiles on incremental About/scroll frames"
@@ -1861,5 +2266,262 @@ mod tests {
 
         ed_tiled.close();
         ed_full.close();
+    }
+
+    /// Exercises the unified `PluginShellOverlay`: About copy latch, Settings Appearance +
+    /// mandatory cross-dylib diagnostics opt-out toggle, Diagnostics Copy SysInfo, Escape &
+    /// backdrop-scrim dismissal, and `PluginEditor::with_persisted_size_at` precedence/save.
+    #[test]
+    fn shell_overlay_settings_diagnostics_toggle_and_persistence() {
+        struct RestoreDiag(bool);
+        impl Drop for RestoreDiag {
+            fn drop(&mut self) {
+                let _ = sync_diagnostics_setting(Some(self.0));
+            }
+        }
+        let original_diag = sync_diagnostics_setting(None);
+        let _restore = RestoreDiag(original_diag);
+        let _ = sync_diagnostics_setting(Some(true));
+
+        let p = params();
+        let mut h = Harness::new(Relay::new(Arc::clone(&p), None), SIZE);
+        assert_eq!(h.view.local.shell.active(), ShellModal::None);
+        assert!(h.view.local.diagnostics_enabled);
+
+        // Open About modal and verify Copy version info populates clipboard + latch.
+        let click_capture = |h: &mut Harness<Relay>, id: &str| -> Option<String> {
+            let r = h.rect(id);
+            let at = Vec2::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+            let mut copied = None;
+            for (down, pressed, released) in [
+                (false, None, None),
+                (true, Some(morf::prelude::Button::Primary), None),
+                (false, None, Some(morf::prelude::Button::Primary)),
+            ] {
+                h.ui.begin_frame(
+                    morf::prelude::PointerInput {
+                        pos: Some(at),
+                        down: morf::prelude::Buttons {
+                            primary: down,
+                            ..morf::prelude::Buttons::default()
+                        },
+                        pressed,
+                        released,
+                        ..morf::prelude::PointerInput::default()
+                    }
+                    .into(),
+                    morf::prelude::Size::new(h.size.0 as f32, h.size.1 as f32),
+                    1.0 / 60.0,
+                );
+                let root = h.view.build(&mut h.ui);
+                let frame = h.ui.end_frame(root);
+                if frame.clipboard.is_some() {
+                    copied = frame.clipboard;
+                }
+            }
+            copied
+        };
+
+        h.click("about");
+        h.frame(Input::default());
+        assert_eq!(h.view.local.shell.active(), ShellModal::About);
+        let about_copied = click_capture(&mut h, "about.copy");
+        h.frame(Input::default());
+        assert!(h.view.local.about_state.is_copied());
+        assert!(
+            about_copied
+                .as_deref()
+                .is_some_and(|s| s.contains(env!("CARGO_PKG_VERSION"))),
+            "about.copy must write version info to clipboard, got: {about_copied:?}"
+        );
+
+        // Switch to Settings, flip Appearance and toggle diagnostics off/on cross-dylib.
+        h.click("shell.tab.settings");
+        h.frame(Input::default());
+        assert_eq!(h.view.local.shell.active(), ShellModal::Settings);
+        h.click("style:1");
+        h.frame(Input::default());
+        assert!(*p.standard_ui.read().unwrap());
+
+        h.click("settings.common.diagnostics");
+        h.frame(Input::default());
+        assert!(!h.view.local.diagnostics_enabled);
+        assert!(
+            !sync_diagnostics_setting(None),
+            "opt-out toggle must persist cross-dylib via sync_diagnostics_setting"
+        );
+
+        h.click("settings.common.diagnostics");
+        h.frame(Input::default());
+        assert!(h.view.local.diagnostics_enabled);
+        assert!(
+            sync_diagnostics_setting(None),
+            "re-enabling diagnostics toggle must persist cross-dylib"
+        );
+
+        // Switch to Diagnostics and exercise Copy SysInfo.
+        h.click("shell.tab.diagnostics");
+        h.frame(Input::default());
+        assert_eq!(h.view.local.shell.active(), ShellModal::Diagnostics);
+        let diag_copied = click_capture(&mut h, "diag.copy_sysinfo");
+        h.frame(Input::default());
+        assert!(h.view.local.diag_state.is_copied());
+        assert!(
+            diag_copied
+                .as_deref()
+                .is_some_and(|s| s.contains("RELAY") && s.contains("diagnostics=on")),
+            "diag.copy_sysinfo must write live sys info to clipboard, got: {diag_copied:?}"
+        );
+
+        // Escape dismisses the active modal.
+        h.key(Key::Escape);
+        h.frame(Input::default());
+        assert_eq!(h.view.local.shell.active(), ShellModal::None);
+
+        // Reopen and dismiss via backdrop scrim click.
+        h.click("about");
+        h.frame(Input::default());
+        assert_eq!(h.view.local.shell.active(), ShellModal::About);
+        let scrim_pt = Vec2::new(2.0, 2.0);
+        h.press_at(scrim_pt);
+        h.release_at(scrim_pt);
+        h.frame(Input::default());
+        assert_eq!(h.view.local.shell.active(), ShellModal::None);
+
+        // Verify with_persisted_size_at precedence & fallback across all cases.
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let prefs_path = std::env::temp_dir().join(format!(
+            "relay-persisted-size-test-{}-{}.txt",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _cleanup = RemoveOnDrop(prefs_path.clone());
+        let _ = std::fs::remove_file(&prefs_path);
+
+        // 1. Missing prefs.txt + empty project size -> default opening SIZE (616x218 = 1.4x).
+        let ed_fresh = build_editor(params(), Some(prefs_path.clone()));
+        assert_eq!(ed_fresh.size(), SIZE);
+
+        // 2. Saved prefs.txt (880x312) + empty project size -> restores 880x312.
+        std::fs::write(&prefs_path, "editor_width = 880\neditor_height = 312\n")
+            .expect("seed 2x prefs.txt");
+        let ed_user = build_editor(params(), Some(prefs_path.clone()));
+        assert_eq!(
+            ed_user.size(),
+            (880, 312),
+            "empty project editor_size must restore per-user prefs.txt size"
+        );
+
+        // 3. Saved prefs.txt equal to DESIGN_SIZE (440x156) must NOT snap back to SIZE (616x218).
+        std::fs::write(&prefs_path, "editor_width = 440\neditor_height = 156\n")
+            .expect("seed min prefs.txt");
+        let ed_min = build_editor(params(), Some(prefs_path.clone()));
+        assert_eq!(
+            ed_min.size(),
+            MIN_SIZE,
+            "persisted MIN_SIZE must not be overwritten by default SIZE"
+        );
+
+        // 4. Project-saved editor_size takes precedence over prefs.txt.
+        let p_project = params();
+        *p_project.editor_size.write().unwrap() = "880x312".into();
+        let ed_project = build_editor(Arc::clone(&p_project), Some(prefs_path.clone()));
+        assert_eq!(
+            ed_project.size(),
+            (880, 312),
+            "project-saved editor_size must take precedence over prefs.txt"
+        );
+
+        // 5. Corrupt / zero prefs.txt falls back cleanly to default SIZE.
+        std::fs::write(&prefs_path, "editor_width = 0\neditor_height = -120\n")
+            .expect("seed corrupt prefs.txt");
+        let ed_corrupt = build_editor(params(), Some(prefs_path.clone()));
+        assert_eq!(ed_corrupt.size(), SIZE);
+
+        // 6. Comment lines and last-write-wins match LocalParams::load_text.
+        std::fs::write(
+            &prefs_path,
+            "# editor_width = 880\n# editor_height = 312\neditor_width = 880\neditor_height = 312\neditor_width = 0\n",
+        )
+        .expect("seed last-write-wins prefs.txt");
+        let ed_overridden = build_editor(params(), Some(prefs_path));
+        assert_eq!(ed_overridden.size(), SIZE);
+    }
+
+    /// Real `morf::Ui` pixel regression: keyboard focus ring must survive on both untoggled and
+    /// toggled meter icon buttons (`MuteInput`, `Passthrough`, `MuteOutput`) in both looks.
+    #[test]
+    fn meter_icon_toggle_preserves_keyboard_focus_ring_when_toggled_and_untoggled() {
+        use morf::renderer::{Pixmap, SoftwareRenderer};
+        use morf_kit::Value as _;
+
+        let sample_rgba = |pm: &Pixmap, w: u32, x: f32, y: f32| -> [u8; 4] {
+            let (xi, yi) = (x.round() as usize, y.round() as usize);
+            let i = (yi * w as usize + xi) * 4;
+            let data = pm.data();
+            [data[i], data[i + 1], data[i + 2], data[i + 3]]
+        };
+        let px_near = |a: [u8; 4], b: [u8; 4], tol: u8| (0..3).all(|c| a[c].abs_diff(b[c]) <= tol);
+        let (w, h_px) = SIZE;
+        let scale = 2.0_f32;
+        let (pw, ph) = ((w as f32 * scale) as u32, (h_px as f32 * scale) as u32);
+        let render = |ui: &mut Ui, view: &mut Relay| -> Pixmap {
+            ui.begin_frame(
+                Input::default(),
+                morf::prelude::Size::new(w as f32, h_px as f32),
+                1.0 / 60.0,
+            );
+            let root = view.build(ui);
+            let frame = ui.end_frame(root);
+            let mut pm = Pixmap::new(pw, ph);
+            SoftwareRenderer::new(pw, ph).render_scene_scaled(frame.scene, scale, &mut pm);
+            pm
+        };
+
+        for standard in [false, true] {
+            for (label, param) in [
+                ("MuteInput", P::MuteInput),
+                ("Passthrough", P::Passthrough),
+                ("MuteOutput", P::MuteOutput),
+            ] {
+                for toggled in [false, true] {
+                    let p = params();
+                    *p.standard_ui.write().unwrap() = standard;
+                    p.set_normalized(param.into(), if toggled { 1.0 } else { 0.0 });
+                    let mut view = Relay::new(p, None);
+                    let mut ui = Ui::default();
+                    let id = view.p.bind(param).hit_id();
+                    let t = view.design.get(!standard).clone();
+                    let want = t.tone(t.chrome.focus_ring).to_srgb_rgba8();
+
+                    let idle_pm = render(&mut ui, &mut view);
+                    let r = ui.rect(id).expect("meter toggle laid out");
+                    let (sx, sy) = ((r.x + r.w * 0.5) * scale, (r.y + 0.75) * scale);
+                    let before = sample_rgba(&idle_pm, pw, sx, sy);
+
+                    ui.focus(id);
+                    let focused_pm = render(&mut ui, &mut view);
+                    assert!(
+                        ui.focus_visible(id),
+                        "{label} (standard={standard}, toggled={toggled}): focus_visible must be true"
+                    );
+                    assert_eq!(
+                        ui.rect(id),
+                        Some(r),
+                        "{label} (standard={standard}, toggled={toggled}): focus must not shift layout"
+                    );
+                    let after = sample_rgba(&focused_pm, pw, sx, sy);
+                    assert!(
+                        !px_near(before, after, 12) && px_near(after, want, 24),
+                        "{label} (standard={standard}, toggled={toggled}): focus ring must render {want:?} at top edge, before={before:?}, after={after:?}"
+                    );
+                }
+            }
+        }
     }
 }

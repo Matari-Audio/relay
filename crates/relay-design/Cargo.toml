@@ -14,4 +14,4 @@ morf-kit-data = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", v
 
 [package.metadata.morf-kit]
 # The editor composes kit components and this crate only (tools/check-design-system.py).
-editors = ["../../plugin/src/ui.rs"]
+editors = ["../../plugin/src/ui.rs", "../../plugin/src/lib.rs"]
