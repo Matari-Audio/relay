@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "relay-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "igd-next",
  "mdns-sd",
@@ -2282,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "relay-plugin"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "clap-sys",
  "moose",
