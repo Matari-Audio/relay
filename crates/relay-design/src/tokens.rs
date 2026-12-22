@@ -3,6 +3,7 @@
 //! geometry. The only file in RELAY that holds raw values.
 
 use morf::prelude::{Color, Font};
+use morf::theme::{ColorTokens, ThemeSpec, derive};
 use morf_kit::{Faces, Palette, Radii, Shape, Sizes, Strokes, Tokens, Tone, TypeScale};
 
 const SEMIBOLD: &[u8] = include_bytes!("../../../plugin/assets/barlow-600.ttf");
@@ -169,6 +170,13 @@ impl Design {
     #[must_use]
     pub const fn get(&self, pixel: bool) -> &Tokens {
         if pixel { &self.pixel } else { &self.standard }
+    }
+
+    /// Derives the 5-plane [`ColorTokens`] from the Signal palette via [`ThemeSpec`].
+    #[must_use]
+    pub fn color_tokens(&self) -> ColorTokens {
+        let p = palette();
+        derive(&ThemeSpec::from_ground(p.canvas, p.surface, p.accent))
     }
 }
 
