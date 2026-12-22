@@ -1922,11 +1922,17 @@ mod tests {
                     h.click("shell::brand");
                     h.frame(Input::default());
                     let (notes, n0, n1) = (h.rect("notes"), h.rect("note-0"), h.rect("note-1"));
+                    let last_idx = (0usize..)
+                        .take_while(|i| h.ui.rect(format!("note-{i}")).is_some())
+                        .last()
+                        .unwrap();
+                    let last_id = format!("note-{last_idx}");
+                    let n_last = h.rect(last_id.as_str());
                     assert!(notes.w > 100.0 && notes.h > 0.0 && n0.y + n0.h <= n1.y + 0.5);
-                    for r in [n0, n1] {
+                    for r in [n0, n1, n_last] {
                         assert!(r.x >= notes.x - 0.5 && r.x + r.w <= notes.x + notes.w + 0.5);
                     }
-                    let max_scroll = ((n1.y + n1.h) - n0.y - notes.h).max(0.0);
+                    let max_scroll = ((n_last.y + n_last.h) - n0.y - notes.h).max(0.0);
                     if md.is_none() {
                         assert!(n0.h > 20.0 && (size != MIN_SIZE || max_scroll > 0.0));
                     } else {
@@ -1942,7 +1948,7 @@ mod tests {
                         wheel_over(&mut h, "notes", 5000.0);
                         assert!(
                             (h.ui.scroll_y("notes") - max_scroll).abs() < 1.0
-                                && (h.rect("note-1").y + h.rect("note-1").h - (notes.y + notes.h))
+                                && (h.rect(&last_id).y + h.rect(&last_id).h - (notes.y + notes.h))
                                     .abs()
                                     < 1.5
                         );

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+<!-- Categories: feat: | fix: | improvement: | optimization: -->
+- feat: **Native floating Settings, About & Diagnostics windows** — Settings, About, and Diagnostics now open in clean floating OS windows with automatic in-window fallback on hosts or environments where secondary windows are unavailable.
+- improvement: **Studio typography & streamlined header** — Adopted Google Sans Flex, Geist Mono, and Geist Pixel across labels, meters, and readouts; flattened the compact header; added a crisp refresh icon; and softened dimmed field placeholders for faster scanning.
+- improvement: **Unified shell, diagnostics opt-out & About fixes** — Added an opt-in diagnostics control in Settings, fixed About changelog wrapping and scroll clamping, and resolved focus-ring artifacts across controls.
+
 ## 0.6.3 (2026-12-16)
 
 <!-- Categories: feat: | fix: | improvement: | optimization: -->
