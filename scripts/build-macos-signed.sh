@@ -58,7 +58,7 @@ for bundle in $NAME.clap $NAME.vst3 $NAME.component; do
   mv -- "$bin.tmp" "$bin"
   lipo "$bin" -verify_arch arm64 x86_64
   mkdir -p "$bundles/$bundle/Contents/Resources"
-  cp "$ROOT_DIR/plugin/assets/DepartureMono-OFL.txt" "$ROOT_DIR/plugin/assets/Silkscreen-OFL.txt" \
+  cp "$ROOT_DIR/plugin/assets/Geist-OFL.txt" \
     "$bundles/$bundle/Contents/Resources/"
 done
 
