@@ -1,4 +1,4 @@
-//! RELAY's editor on MORF 2's unified DSL: `ThemeSpec -> ColorTokens`, `shell_bar` +
+//! RELAY's editor on MORF 2's unified DSL: `ThemeSpec -> ColorTokens`, flat header bar +
 //! `plugin_shell`, `text_field` (`Commit::Settled`), `choice`, borderless tonal containers,
 //! IN/OUT meters with gain faders, return-source strips, and the unified shell overlay.
 
@@ -23,15 +23,14 @@ use morf_kit_entry::{Commit, field, text_field};
 use morf_kit_overlay::clamped_modal_bounds;
 use morf_kit_shell::{
     AboutState, ActivityItem, ActivitySeverity, BuildInfo, DiagnosticsAction, DiagnosticsMetrics,
-    DiagnosticsSpec, DiagnosticsState, PluginShellOverlay, ReportTarget, ShellAction, ShellModal,
+    DiagnosticsSpec, DiagnosticsState, PluginShellOverlay, ReportTarget, ShellModal,
     diagnostics_opt_out_row, diagnostics_panel, modal_card, parse_changelog, plugin_shell,
-    shell_bar,
 };
 use relay_core::{Net, Peak, Shared};
 use relay_design::Design;
 use relay_design::icon::{
-    CHECK, COPY, DICE, EYE, EYE_OFF, HASH, LINK, LOCK, MIC, MIC_OFF, SPEAKER, SPEAKER_OFF, THRU,
-    WIFI,
+    CHECK, COPY, EYE, EYE_OFF, HASH, LINK, LOCK, MIC, MIC_OFF, REFRESH, SETTINGS, SPEAKER,
+    SPEAKER_OFF, THRU, WIFI,
 };
 pub(crate) use relay_design::{DESIGN_SIZE, MAX_SIZE, MIN_SIZE, SIZE};
 
@@ -228,11 +227,12 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
 
     sync_and_clean(&shared.room, &mut v.room, &mut v.synced_room);
     let room = text_field("room", &mut v.room)
+        .placeholder("Room name")
         .icon(HASH)
         .font(Face::Mono, Type::Caption)
         .max_len(FIELD_MAX_CHARS)
         .commit(Commit::Settled)
-        .action(DICE, "New room name", |s| *s = relay_core::room_name())
+        .action(REFRESH, "New room name", |s| *s = relay_core::room_name())
         .show(ui, t);
     if room.submitted {
         shared.set_text(&shared.room, &v.room);
@@ -250,6 +250,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         (EYE, "Show password")
     };
     let mut pass = text_field("pass", &mut v.password)
+        .placeholder("Password (optional)")
         .icon(LOCK)
         .font(Face::Body, Type::Caption)
         .max_len(FIELD_MAX_CHARS)
@@ -412,7 +413,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     v.local.live = lit == Tone::Accent;
 
     let sources = shared.talkers.lock().unwrap().len();
-    let talk = if picked == 1 {
+    let talk = (picked == 1).then(|| {
         if activated(ui, "mics") {
             v.local.mic_panel = !v.local.mic_panel;
             if v.local.mic_panel {
@@ -437,27 +438,52 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
             .tone(Tone::Accent)
             .inline()
             .el()
-    } else {
-        spacer().w(0.0).grow(0.0)
-    };
+    });
 
-    let bar = shell_bar("shell", "RELAY")
-        .brand(relay_design::brand(
+    let brand_btn = button(ui, t, "shell::brand", "RELAY")
+        .content(relay_design::brand(
             t,
             v.born.elapsed().as_secs_f32(),
             v.local.live,
             pixel,
         ))
-        .trailing(talk)
-        .trailing(mode_switch.el)
-        .show(ui, t);
-    if bar.action == Some(ShellAction::Brand) {
+        .variant(Variant::Ghost)
+        .inline();
+    if brand_btn.clicked() {
         v.local.shell.toggle(ShellModal::About);
         if v.local.shell.is_open() {
             v.local.mic_panel = false;
             v.local.diagnostics_enabled = sync_diagnostics_setting(None);
         }
     }
+
+    let settings_open = v.local.shell.active() == ShellModal::Settings;
+    let settings_btn = icon_button(ui, t, "shell::settings", SETTINGS, "Settings")
+        .variant(if settings_open {
+            Variant::Soft
+        } else {
+            Variant::Ghost
+        })
+        .tone(if settings_open {
+            Tone::Accent
+        } else {
+            Tone::Dim
+        })
+        .inline();
+    if settings_btn.clicked() {
+        v.local.shell.toggle(ShellModal::Settings);
+        if v.local.shell.is_open() {
+            v.local.mic_panel = false;
+            v.local.diagnostics_enabled = sync_diagnostics_setting(None);
+        }
+    }
+
+    let mut header_end = Vec::with_capacity(3);
+    if let Some(talk_btn) = talk {
+        header_end.push(talk_btn);
+    }
+    header_end.extend([mode_switch.el, settings_btn.el()]);
+    let header = relay_design::header_bar(t, brand_btn.el(), header_end);
 
     let body = if picked == 1 && v.local.mic_panel {
         microphones(ui, t, v)
@@ -478,7 +504,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
             .basis(0.0)
             .grow(1.0)
     };
-    let left = container::group(t, [bar.el, body]).min_w(0.0);
+    let left = container::group(t, [header, body]).min_w(0.0);
     let meters = meters(ui, t, v);
     if picked != 1 {
         v.local.copied = None;
@@ -1177,6 +1203,7 @@ mod tests {
             let h = open(size);
             h.assert_inside(&[
                 "shell::brand",
+                "shell::settings",
                 "room",
                 "pass",
                 "mode:0",
@@ -1187,6 +1214,17 @@ mod tests {
                 "Input",
                 "Output",
             ]);
+            assert!(
+                (h.rect("shell::brand").x - h.rect("status-dot").x).abs() < 1.0,
+                "brand sits flush on left pane with no bar inset at {size:?}: brand={:?} status-dot={:?}",
+                h.rect("shell::brand"),
+                h.rect("status-dot")
+            );
+            let (settings, roll) = (h.rect("shell::settings"), h.rect("room::action"));
+            assert!(
+                ((settings.x + settings.w) - (roll.x + roll.w)).abs() < 8.0,
+                "settings aligns with right field action at {size:?}: settings={settings:?} roll={roll:?}"
+            );
             for p in [P::Input, P::Output] {
                 let (f, th) = (h.rect(&p.id()), h.rect(&format!("{}::thumb", p.id())));
                 assert!(
@@ -1292,6 +1330,70 @@ mod tests {
             ),
             ("jam".into(), "jam")
         );
+    }
+
+    #[test]
+    fn empty_fields_show_placeholders_and_settings_button_opens_popup() {
+        for standard in [false, true] {
+            let p = params();
+            p.link.0.set_text(&p.link.0.room, "");
+            p.link.0.set_text(&p.link.0.password, "");
+            p.set_normalized(P::Mode.into(), 0.0);
+            *p.standard_ui.write().unwrap() = standard;
+            let mut h = Harness::new(Relay::new(Arc::clone(&p), None), SIZE);
+            let mut ui = Ui::default();
+            let pm_empty = render_pm(&mut ui, &mut h.view, SIZE, 1.0);
+            if let Ok(dir) = std::env::var("RELAY_SNAP_DIR") {
+                let look = if standard { "standard" } else { "pixel" };
+                moose_test::save_png(
+                    &PathBuf::from(dir).join(format!("relay-empty-{look}-14x.png")),
+                    pm_empty.data(),
+                    SIZE.0,
+                    SIZE.1,
+                );
+            }
+            let bg = relay_design::tokens::palette().field.to_srgb_rgba8();
+            for (id, want_name) in [("room", "Room name"), ("pass", "Password (optional)")] {
+                let r = ui.rect(id).unwrap();
+                let mut ink_px = 0usize;
+                for y in (r.y as u32)..((r.y + r.h) as u32) {
+                    for x in (r.x as u32)..((r.x + r.w) as u32) {
+                        let i = (y as usize * SIZE.0 as usize + x as usize) * 4;
+                        let px = &pm_empty.data()[i..i + 4];
+                        if (0..3).any(|c| px[c].abs_diff(bg[c]) > 18) {
+                            ink_px += 1;
+                        }
+                    }
+                }
+                assert!(
+                    ink_px > 20,
+                    "{id} ({want_name}, standard={standard}) should paint dimmed placeholder text, got {ink_px} px"
+                );
+            }
+
+            h.frame(Input::default());
+            h.click("shell::settings");
+            h.frame(Input::default());
+            assert_eq!(h.view.local.shell.active(), ShellModal::Settings);
+            let card = h.rect("shell.modal");
+            assert!(
+                card.w < SIZE.0 as f32 && card.h < SIZE.1 as f32 && card.x > 10.0 && card.y > 10.0,
+                "settings modal should float centered over editor at SIZE: {card:?}"
+            );
+            let pm_settings = render_pm(&mut ui, &mut h.view, SIZE, 1.0);
+            if let Ok(dir) = std::env::var("RELAY_SNAP_DIR") {
+                let look = if standard { "standard" } else { "pixel" };
+                moose_test::save_png(
+                    &PathBuf::from(dir).join(format!("relay-settings-{look}-14x.png")),
+                    pm_settings.data(),
+                    SIZE.0,
+                    SIZE.1,
+                );
+            }
+            h.key(Key::Escape);
+            h.frame(Input::default());
+            assert_eq!(h.view.local.shell.active(), ShellModal::None);
+        }
     }
 
     #[test]
