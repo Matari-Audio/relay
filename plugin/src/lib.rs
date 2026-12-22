@@ -71,7 +71,7 @@ pub struct RelayParams {
     pub mute_output: BoolParam,
     #[param(name = "Local passthrough", default = true)]
     pub passthrough: BoolParam,
-    /// False: Matari's pixel style. True: the smooth Barlow style.
+    /// False: Matari's pixel style. True: the smooth Standard style.
     #[persist = "standard_ui"]
     pub standard_ui: RwLock<bool>,
     /// Last closed editor size as `"WxH"`, empty for default [`ui::SIZE`].

@@ -97,6 +97,20 @@ pub fn notes_list(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
         .grow(1.0)
 }
 
+/// Root surface for a native OS floating popup dialog (overlay plane, no scrim or outer box).
+#[must_use]
+pub fn dialog_frame(t: &Tokens, body: El) -> El {
+    let inner = container::group(t, [body])
+        .pad(t.space.m)
+        .w(Len::Pct(100.0))
+        .h(Len::Pct(100.0))
+        .min_w(0.0)
+        .min_h(0.0)
+        .align(Align::Stretch)
+        .id("shell.dialog");
+    Skin::new(Role::Modal).apply(t, inner)
+}
+
 /// The `Ui` default font: the body face at the body size.
 #[must_use]
 pub fn default_font(t: &Tokens) -> Option<Font> {

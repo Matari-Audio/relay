@@ -14,10 +14,11 @@ colors:
   red: "#ff2d46"
 radius: 1px Pixel, 4px Standard
 fonts:
-  pixel_heading: Silkscreen
-  pixel_body: Departure Mono
-  standard_ui: Barlow 600/700
-  standard_numbers: Martian Mono
+  pixel_heading: Geist Pixel Square
+  pixel_body: Geist Pixel Square
+  pixel_numbers: Geist Mono
+  standard_ui: Google Sans Flex
+  standard_numbers: Geist Mono
   icons: Material Symbols Outlined
 ---
 
@@ -26,22 +27,22 @@ fonts:
 The live Matari Audio landing page supplies RELAY's color and type. The
 plugin editor and browser listen page use the same dark charcoal, lime signal,
 and pixel typography. The plugin also offers a saved Standard appearance:
-Barlow and Martian Mono with 4px corners, retaining the Signal palette.
+Google Sans Flex and Geist Mono with 4px corners, retaining the Signal palette.
 
 ## Type and surfaces
 
-- **Pixel, default.** Silkscreen carries the wordmark, mode labels and main
-  actions. Departure Mono carries fields, status, room roster and readouts.
+- **Pixel, default.** Geist Pixel Square carries the wordmark, headings, labels
+  and controls. Geist Mono carries crisp tabular numerals and room text.
   Corners are 1px. Keep text large enough to read at the plugin's default
   440×156 size and the browser card's content-sized width.
-- **Standard, plugin only.** Barlow 600/700 carries words and Martian Mono
+- **Standard, plugin only.** Google Sans Flex carries words and Geist Mono
   carries values. Corners are 4px. The setting is saved with the DAW project.
 - **Color.** Charcoal `bg`, darker meter `well`, one `field` fill and one
   `hover` fill. Lime `accent` marks primary action, selection, live status,
   logo and the low meter range. Use dark `ink` on lime. Yellow and red belong
   to hot meter levels and warning/error states.
-- **Fonts.** Departure Mono and Silkscreen use SIL OFL 1.1; their notices ship
-  beside the plugin and browser assets.
+- **Fonts.** Geist Mono and Geist Pixel Square ship under SIL OFL 1.1
+  (`Geist-OFL.txt`); Google Sans Flex ships under SIL OFL 1.1.
 
 ## Editor
 
@@ -52,8 +53,12 @@ Barlow and Martian Mono with 4px corners, retaining the Signal palette.
   password, link and status on the left; IN and OUT L/R meters with square non-rounded
   gain handles (dimming and slightly desaturating meter energy above the handle) and
   color-coded Material Symbols Outlined mute/thru icon toggles on the right.
-- The RELAY wordmark opens changelog and Appearance controls. Pixel and
-  Standard are the two explicit choices. The microphone icon stays in the
+- The RELAY wordmark and Settings icon open About, Settings, and Diagnostics
+  in a native OS floating popup window (`RELAY — About`, `RELAY — Settings`,
+  `RELAY — Diagnostics`) when the host supports top-level plugin windows,
+  falling back automatically to the centered in-window overlay when native
+  windows are unavailable or refused. Pixel and Standard are the two explicit
+  choices. The microphone icon stays in the
   header while sharing and opens listener strips. Each narrow charcoal strip
   has a name and microphone mute button above live L/R level rails with the
   same peak hold and gain fader as IN/OUT. A thin line across the rails marks
