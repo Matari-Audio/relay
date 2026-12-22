@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.4
 
 <!-- Categories: feat: | fix: | improvement: | optimization: -->
 - feat: **Native floating Settings, About & Diagnostics windows** — Settings, About, and Diagnostics now open in clean floating OS windows with automatic in-window fallback on hosts or environments where secondary windows are unavailable.
