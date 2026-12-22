@@ -8,9 +8,17 @@ pub mod tokens;
 
 pub use tokens::{ASPECT_RATIO, DESIGN_SIZE, Design, MAX_SIZE, MIN_SIZE, SIZE, icon};
 
-use morf::prelude::{Align, El, Font, Len, col, row};
+use morf::prelude::{Align, El, Font, Len};
 use morf_kit::plane::{Role, Skin};
-use morf_kit::{Face, Tokens, Tone, Type, art, ink_text};
+use morf_kit::{Face, Tokens, Tone, Type, art, container, ink_text};
+
+/// Copies `t` with `space.m` set to `unit` so `morf_kit::container` helpers keep RELAY's tight
+/// cadence inside the 156px-tall utility window without raw `.gap(...)` calls.
+fn with_rhythm(t: &Tokens, unit: f32) -> Tokens {
+    let mut out = t.clone();
+    out.space.m = unit;
+    out
+}
 
 /// The RELAY mark at `time` seconds, a line high; `live` ripples it. The Pixel look snaps it to
 /// whole pixels.
@@ -28,25 +36,25 @@ pub fn mark(t: &Tokens, time: f32, live: bool, pixel: bool) -> El {
 /// The RELAY brand lockup (animated mark + wordmark) for the shell bar.
 #[must_use]
 pub fn brand(t: &Tokens, time: f32, live: bool, pixel: bool) -> El {
-    row([
-        mark(t, time, live, pixel),
-        ink_text(t, "RELAY", Type::Title, Face::Brand, t.tone(Tone::Ink)),
-    ])
-    .gap(t.space.xs)
-    .align(Align::Center)
+    container::strip_nowrap(
+        &with_rhythm(t, t.space.xs),
+        [
+            mark(t, time, live, pixel),
+            ink_text(t, "RELAY", Type::Title, Face::Brand, t.tone(Tone::Ink)),
+        ],
+    )
 }
 
 /// Compact column using `t.space.xxs` spacing for RELAY's 156px-tall layout.
 #[must_use]
 pub fn compact_col(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
-    col(children).gap(t.space.xxs).align(Align::Stretch)
+    container::group(&with_rhythm(t, t.space.xxs), children)
 }
 
 /// Tight strip of return-source controls (`strip_w` cadence), borderless recessed plane.
 #[must_use]
 pub fn strip_frame(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
-    let inner = row(children)
-        .gap(t.space.xxs)
+    let inner = container::strip_nowrap(&with_rhythm(t, t.space.xxs), children)
         .pad(t.space.xxs)
         .align(Align::Stretch);
     Skin::new(Role::Inset).apply(t, inner)
@@ -55,8 +63,7 @@ pub fn strip_frame(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
 /// Main two-column stage: flexible left pane beside the fixed meter column.
 #[must_use]
 pub fn stage(t: &Tokens, left: El, meters: El) -> El {
-    row([left.basis(0.0).grow(1.0).clip(), meters])
-        .gap(t.space.m)
+    container::strip_nowrap(t, [left.basis(0.0).grow(1.0).clip(), meters])
         .pad(t.space.s)
         .align(Align::Stretch)
 }
@@ -73,10 +80,8 @@ pub fn meters_frame(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
 /// Scrollable changelog list with right gutter clearance for wrapped notes.
 #[must_use]
 pub fn notes_list(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
-    col(children)
-        .gap(t.space.hair)
+    container::group(&with_rhythm(t, t.space.hair), children)
         .pad((0.0, t.space.m, 0.0, 0.0))
-        .align(Align::Stretch)
         .scroll_y()
         .id("notes")
         .min_w(0.0)
