@@ -6,11 +6,11 @@ use morf::prelude::{Color, Font};
 use morf::theme::{ColorTokens, ThemeSpec, derive};
 use morf_kit::{Faces, Palette, Radii, Shape, Sizes, Strokes, Tokens, Tone, TypeScale};
 
-const SEMIBOLD: &[u8] = include_bytes!("../../../plugin/assets/barlow-600.ttf");
-const BOLD: &[u8] = include_bytes!("../../../plugin/assets/barlow-700.ttf");
-const MONO: &[u8] = include_bytes!("../../../plugin/assets/martian-mono.ttf");
-const PIXEL: &[u8] = include_bytes!("../../../plugin/assets/silkscreen.ttf");
-const DEPARTURE: &[u8] = include_bytes!("../../../plugin/assets/departure-mono.ttf");
+const GSF_BODY: &[u8] = include_bytes!("../../../plugin/assets/google-sans-flex-body.ttf");
+const GSF_HEAD: &[u8] = include_bytes!("../../../plugin/assets/google-sans-flex-head.ttf");
+const GEIST_MONO: &[u8] = include_bytes!("../../../plugin/assets/geist-mono-regular.ttf");
+const GEIST_MONO_SEMI: &[u8] = include_bytes!("../../../plugin/assets/geist-mono-semibold.ttf");
+const GEIST_PIXEL: &[u8] = include_bytes!("../../../plugin/assets/geist-pixel-square.ttf");
 /// Material Symbols Outlined (static wght=500, opsz=20, non-rounded), subset to the glyphs below.
 const ICONS: &[u8] = include_bytes!("../../../plugin/assets/material-symbols-relay.ttf");
 
@@ -72,8 +72,8 @@ pub const fn palette() -> Palette {
     }
 }
 
-/// RELAY's two looks, built once: Standard (Barlow and Martian Mono, rounded) and Pixel
-/// (Silkscreen and Departure Mono, square), the default.
+/// RELAY's two looks, built once: Standard (Google Sans Flex and Geist Mono, rounded) and Pixel
+/// (Geist Pixel Square and Geist Mono, square), the default.
 #[derive(Debug, Clone)]
 pub struct Design {
     standard: Tokens,
@@ -86,14 +86,14 @@ impl Design {
     pub fn load() -> Self {
         let load =
             |name: &str, bytes| Some(Font::from_bytes(name, bytes).expect("bundled font parses"));
-        let (semibold, bold, mono) = (
-            load("Barlow SemiBold", SEMIBOLD),
-            load("Barlow Bold", BOLD),
-            load("Martian Mono", MONO),
+        let (gsf_body, gsf_head, mono_semi) = (
+            load("Google Sans Flex", GSF_BODY),
+            load("Google Sans Flex Head", GSF_HEAD),
+            load("Geist Mono SemiBold", GEIST_MONO_SEMI),
         );
-        let (silkscreen, departure, icons) = (
-            load("Silkscreen", PIXEL),
-            load("Departure Mono", DEPARTURE),
+        let (geist_pixel, geist_mono, icons) = (
+            load("Geist Pixel Square", GEIST_PIXEL),
+            load("Geist Mono", GEIST_MONO),
             load("Material Symbols Outlined", ICONS),
         );
         let base = Tokens::studio();
@@ -112,16 +112,16 @@ impl Design {
         let look = |fonts: Faces, pixel: bool| {
             let text = if pixel {
                 TypeScale {
-                    micro: 7.0,
+                    micro: 7.5,
                     caption: 9.0,
-                    label: 9.0,
+                    label: 9.5,
                     body: 12.0,
-                    title: 12.0,
+                    title: 13.0,
                 }
             } else {
                 TypeScale {
                     micro: 7.5,
-                    caption: 9.0,
+                    caption: 9.5,
                     label: 10.5,
                     body: 12.0,
                     title: 14.0,
@@ -146,18 +146,18 @@ impl Design {
             }
         };
         let standard = Faces {
-            body: semibold.clone(),
-            mono,
-            head: semibold,
-            brand: bold,
+            body: gsf_body,
+            mono: mono_semi,
+            head: gsf_head.clone(),
+            brand: gsf_head,
             icons: icons.clone(),
             music: None,
         };
         let pixel = Faces {
-            body: departure.clone(),
-            mono: departure,
-            head: silkscreen.clone(),
-            brand: silkscreen,
+            body: geist_pixel.clone(),
+            mono: geist_mono,
+            head: geist_pixel.clone(),
+            brand: geist_pixel,
             icons,
             music: None,
         };

@@ -2,16 +2,23 @@
 //! `plugin_shell`, `text_field` (`Commit::Settled`), `choice`, borderless tonal containers,
 //! IN/OUT meters with gain faders, return-source strips, and the unified shell overlay.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use moose_core::editor::{Editor, PluginContext};
 use moose_morf::kit::{append_plugin_utm, open_url, sync_diagnostics_setting};
-use moose_morf::{Params, PluginEditor};
-use morf::prelude::{Align, El, HostBounds, Justify, Len, ResizePolicy, Ui, row, spacer};
+use moose_morf::{
+    Backdrop, EditorWindows, Params, Placement, PluginEditor, PopupWindowHost, PopupWindowSpec,
+    supports_native_popups,
+};
+use morf::prelude::{
+    Align, El, HostBounds, Justify, Key, Len, Mods, ResizePolicy, Size, Ui, row, spacer,
+};
 use morf::theme::ColorTokens;
 use morf_kit::{
     Bind, Face, Ranged, Tokens, Tone, Type, activated, container, dot, flip, ink_text, label,
@@ -79,11 +86,63 @@ fn link_state(s: &Shared, standard: bool) -> String {
     out
 }
 
-struct Local {
-    shell: PluginShellOverlay,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupKey {
+    Shell,
+}
+
+const POPUP_SIZE: (u32, u32) = (480, 280);
+const POPUP_MIN_SIZE: (u32, u32) = (400, 220);
+
+fn popup_title(modal: ShellModal) -> &'static str {
+    match modal {
+        ShellModal::About => "RELAY — About",
+        ShellModal::Settings => "RELAY — Settings",
+        ShellModal::Diagnostics => "RELAY — Diagnostics",
+        ShellModal::None | ShellModal::License => "RELAY",
+    }
+}
+
+fn popup_spec(modal: ShellModal) -> PopupWindowSpec {
+    PopupWindowSpec::new(popup_title(modal), POPUP_SIZE)
+        .min_size(POPUP_MIN_SIZE)
+        .resizable(true)
+        .placement(Placement::Centered)
+        .backdrop(Backdrop::Opaque)
+        .focus(true)
+}
+
+fn is_shell_dialog(modal: ShellModal) -> bool {
+    matches!(
+        modal,
+        ShellModal::About | ShellModal::Settings | ShellModal::Diagnostics
+    )
+}
+
+struct PopupState {
+    active: Option<ShellModal>,
     about_state: AboutState,
     diag_state: DiagnosticsState,
     diagnostics_enabled: bool,
+    #[cfg(test)]
+    changelog_override: Option<String>,
+}
+
+impl Default for PopupState {
+    fn default() -> Self {
+        Self {
+            active: None,
+            about_state: AboutState::default(),
+            diag_state: DiagnosticsState::default(),
+            diagnostics_enabled: sync_diagnostics_setting(None),
+            #[cfg(test)]
+            changelog_override: None,
+        }
+    }
+}
+
+struct Local {
+    shell: PluginShellOverlay,
     mic_panel: bool,
     show_password: bool,
     show_address: bool,
@@ -96,9 +155,6 @@ impl Default for Local {
     fn default() -> Self {
         Self {
             shell: PluginShellOverlay::new(),
-            about_state: AboutState::default(),
-            diag_state: DiagnosticsState::default(),
-            diagnostics_enabled: sync_diagnostics_setting(None),
             mic_panel: false,
             show_password: false,
             show_address: false,
@@ -129,17 +185,33 @@ pub(crate) struct Relay {
     epoch: u64,
     max: [f32; 2],
     local: Local,
-    #[cfg(test)]
-    changelog_override: Option<String>,
+    wins: EditorWindows,
+    popups: PopupWindowHost<PopupKey>,
+    popup_state: Rc<RefCell<PopupState>>,
+    last_dialog_active: Option<ShellModal>,
 }
 
 impl Relay {
+    #[cfg(test)]
     pub(crate) fn new(params: Arc<RelayParams>, ctx: Option<PluginContext>) -> Self {
+        Self::new_with_windows(
+            params,
+            ctx,
+            EditorWindows::headless(moose_morf::WindowCaps::default()),
+        )
+    }
+
+    pub(crate) fn new_with_windows(
+        params: Arc<RelayParams>,
+        ctx: Option<PluginContext>,
+        wins: EditorWindows,
+    ) -> Self {
         let shared = Arc::clone(&params.link.0);
         let (room, password) = (Shared::text(&shared.room), Shared::text(&shared.password));
         let design = Design::load();
         let colors = design.color_tokens();
         let now = Instant::now();
+        let popups = PopupWindowHost::new(supports_native_popups(&wins));
         Self {
             synced_room: room.clone(),
             synced_password: password.clone(),
@@ -160,8 +232,59 @@ impl Relay {
             epoch: u64::MAX,
             max: [0.0; 2],
             local: Local::default(),
-            #[cfg(test)]
-            changelog_override: None,
+            wins,
+            popups,
+            popup_state: Rc::new(RefCell::new(PopupState::default())),
+            last_dialog_active: None,
+        }
+    }
+
+    fn native_popups_active(&self) -> bool {
+        supports_native_popups(&self.wins) && self.popups.is_native_active()
+    }
+
+    fn active_dialog(&self) -> Option<ShellModal> {
+        self.popup_state.borrow().active.or_else(|| {
+            let active = self.local.shell.active();
+            active.is_open().then_some(active)
+        })
+    }
+
+    fn drain_popup_closes(&mut self) -> bool {
+        if self.popups.take_closed().contains(&PopupKey::Shell) {
+            self.popup_state.borrow_mut().active = None;
+            self.local.shell.close();
+            return true;
+        }
+        false
+    }
+
+    fn close_dialogs(&mut self) {
+        self.popup_state.borrow_mut().active = None;
+        self.local.shell.close();
+    }
+
+    fn toggle_dialog(&mut self, modal: ShellModal) {
+        let _ = self.popups.poll(&self.wins);
+        let _ = self.drain_popup_closes();
+        if self.native_popups_active() {
+            let mut st = self.popup_state.borrow_mut();
+            if st.active == Some(modal) {
+                st.active = None;
+            } else {
+                st.active = Some(modal);
+                st.diagnostics_enabled = sync_diagnostics_setting(None);
+                self.local.mic_panel = false;
+                self.popups.raise(PopupKey::Shell);
+            }
+            self.local.shell.close();
+        } else {
+            self.popup_state.borrow_mut().active = None;
+            self.local.shell.toggle(modal);
+            if self.local.shell.is_open() {
+                self.local.mic_panel = false;
+                self.popup_state.borrow_mut().diagnostics_enabled = sync_diagnostics_setting(None);
+            }
         }
     }
 
@@ -171,16 +294,119 @@ impl Relay {
     }
 }
 
+struct RelayDialogView {
+    params: Arc<RelayParams>,
+    shared: Arc<Shared>,
+    design: Design,
+    colors: ColorTokens,
+    state: Rc<RefCell<PopupState>>,
+    last_active: Option<ShellModal>,
+    last_link: Option<String>,
+}
+
+impl RelayDialogView {
+    fn wake_main(&self) {
+        if let Some(wake) = self
+            .shared
+            .ui_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            wake();
+        }
+    }
+}
+
+impl morf::host::View for RelayDialogView {
+    fn build(&mut self, ui: &mut Ui) -> El {
+        let pixel = !*self
+            .params
+            .standard_ui
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let t = self.design.get(pixel).clone();
+        let t = &t;
+        ui.set_color_tokens(&self.colors);
+        if let Some(font) = relay_design::default_font(t) {
+            ui.set_default_font(font);
+        }
+        let esc = ui.key_down(Key::Escape);
+        let active = self.state.borrow().active.unwrap_or(ShellModal::None);
+        let body = if is_shell_dialog(active) {
+            let mut st = self.state.borrow_mut();
+            let sc = build_shell_content(ui, t, active, &self.params, &self.shared, &mut st);
+            if esc || !sc.keep_open {
+                st.active = None;
+                drop(st);
+                self.wake_main();
+            } else if let Some(tab) = sc.next_tab
+                && tab != active
+            {
+                st.active = Some(tab);
+                drop(st);
+                self.wake_main();
+            }
+            sc.compose(t, true).0
+        } else {
+            if esc {
+                self.state.borrow_mut().active = None;
+                self.wake_main();
+            }
+            spacer()
+        };
+        self.last_active = self.state.borrow().active;
+        relay_design::dialog_frame(t, body)
+    }
+
+    fn changed(&mut self) -> bool {
+        let active = self.state.borrow().active;
+        let standard = *self
+            .params
+            .standard_ui
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let link = link_state(&self.shared, standard);
+        let changed = active != self.last_active || self.last_link.as_ref() != Some(&link);
+        self.last_active = active;
+        self.last_link = Some(link);
+        changed
+    }
+
+    fn wants_frame(&self) -> bool {
+        let st = self.state.borrow();
+        st.about_state.is_copied() || st.diag_state.is_copied()
+    }
+
+    fn claims_key(&self, key: &Key, _mods: Mods) -> bool {
+        matches!(key, Key::Escape)
+    }
+
+    fn min_size(&self) -> Size {
+        Size::new(POPUP_MIN_SIZE.0 as f32, POPUP_MIN_SIZE.1 as f32)
+    }
+}
+
 impl morf::host::View for Relay {
     fn build(&mut self, ui: &mut Ui) -> El {
         build(ui, self)
     }
 
     fn changed(&mut self) -> bool {
+        let popup_poll = self.popups.poll(&self.wins);
+        let popup_closed = self.drain_popup_closes();
+        let dialog_active = self.popup_state.borrow().active;
+        let dialog_changed = dialog_active != self.last_dialog_active;
+        self.last_dialog_active = dialog_active;
         let dirty = self.p.bridge().take_dirty();
         let link = link_state(&self.shared, *self.params.standard_ui.read().unwrap());
         let epoch = self.params.output.parameter_edit_epoch();
-        let changed = dirty || self.link.as_ref() != Some(&link) || epoch != self.epoch;
+        let changed = dirty
+            || popup_poll
+            || popup_closed
+            || dialog_changed
+            || self.link.as_ref() != Some(&link)
+            || epoch != self.epoch;
         (self.link, self.epoch) = (Some(link), epoch);
         self.shared.peaks.take_into(&mut self.peaks);
         changed || self.peaks.iter().any(|&p| p != 0.0)
@@ -188,10 +414,11 @@ impl morf::host::View for Relay {
 
     fn wants_frame(&self) -> bool {
         let mut rails = self.rails.iter().chain(self.mic_rails.values().flatten());
+        let st = self.popup_state.borrow();
         self.local.live
             || self.local.copied.is_some()
-            || self.local.about_state.is_copied()
-            || self.local.diag_state.is_copied()
+            || st.about_state.is_copied()
+            || st.diag_state.is_copied()
             || rails.any(Ballistics::animating)
     }
 
@@ -215,6 +442,8 @@ fn sync_and_clean(slot: &Mutex<String>, buf: &mut String, seen: &mut String) {
 }
 
 fn build(ui: &mut Ui, v: &mut Relay) -> El {
+    let _ = v.popups.poll(&v.wins);
+    let _ = v.drain_popup_closes();
     let pixel = !*v.params.standard_ui.read().unwrap();
     let t = v.design.get(pixel).clone();
     let t = &t;
@@ -249,10 +478,15 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     } else {
         (EYE, "Show password")
     };
+    let pass_face = if !was_shown && !v.password.is_empty() {
+        Face::Mono
+    } else {
+        Face::Body
+    };
     let mut pass = text_field("pass", &mut v.password)
         .placeholder("Password (optional)")
         .icon(LOCK)
-        .font(Face::Body, Type::Caption)
+        .font(pass_face, Type::Caption)
         .max_len(FIELD_MAX_CHARS)
         .commit(Commit::Settled)
         .action(eye, eye_name, |_| *show = !*show);
@@ -417,7 +651,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         if activated(ui, "mics") {
             v.local.mic_panel = !v.local.mic_panel;
             if v.local.mic_panel {
-                v.local.shell.close();
+                v.close_dialogs();
             }
         }
         let lit_btn = sources > 0 || v.local.mic_panel;
@@ -450,14 +684,10 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         .variant(Variant::Ghost)
         .inline();
     if brand_btn.clicked() {
-        v.local.shell.toggle(ShellModal::About);
-        if v.local.shell.is_open() {
-            v.local.mic_panel = false;
-            v.local.diagnostics_enabled = sync_diagnostics_setting(None);
-        }
+        v.toggle_dialog(ShellModal::About);
     }
 
-    let settings_open = v.local.shell.active() == ShellModal::Settings;
+    let settings_open = v.active_dialog() == Some(ShellModal::Settings);
     let settings_btn = icon_button(ui, t, "shell::settings", SETTINGS, "Settings")
         .variant(if settings_open {
             Variant::Soft
@@ -471,11 +701,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         })
         .inline();
     if settings_btn.clicked() {
-        v.local.shell.toggle(ShellModal::Settings);
-        if v.local.shell.is_open() {
-            v.local.mic_panel = false;
-            v.local.diagnostics_enabled = sync_diagnostics_setting(None);
-        }
+        v.toggle_dialog(ShellModal::Settings);
     }
 
     let mut header_end = Vec::with_capacity(3);
@@ -509,7 +735,46 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     if picked != 1 {
         v.local.copied = None;
     }
-    let overlay = build_shell_overlay(ui, t, v, &shared);
+    let want_native = v
+        .popup_state
+        .borrow()
+        .active
+        .filter(|&m| is_shell_dialog(m));
+    let overlay = if let Some(modal) = want_native {
+        let (params, shared, design, colors, state) = (
+            Arc::clone(&v.params),
+            Arc::clone(&shared),
+            v.design.clone(),
+            v.colors,
+            Rc::clone(&v.popup_state),
+        );
+        let native_ok = v
+            .popups
+            .sync(&v.wins, &[(PopupKey::Shell, popup_spec(modal))], |_| {
+                Box::new(RelayDialogView {
+                    params: Arc::clone(&params),
+                    shared: Arc::clone(&shared),
+                    design: design.clone(),
+                    colors,
+                    state: Rc::clone(&state),
+                    last_active: Some(modal),
+                    last_link: None,
+                })
+            });
+        if native_ok {
+            v.local.shell.close();
+            None
+        } else {
+            // Automatic fallback when native popups are unsupported or refused.
+            v.popup_state.borrow_mut().active = None;
+            v.local.shell.open(modal);
+            build_shell_overlay(ui, t, v, &shared)
+        }
+    } else {
+        let _ = v.popups.sync(&v.wins, &[], |_| unreachable!());
+        build_shell_overlay(ui, t, v, &shared)
+    };
+    v.last_dialog_active = v.popup_state.borrow().active;
     plugin_shell("shell", relay_design::stage(t, left, meters))
         .overlay(overlay)
         .el(ui, t)
@@ -750,9 +1015,255 @@ fn meter_toggle(
         .w(w)
 }
 
-fn build_shell_overlay(ui: &mut Ui, t: &Tokens, v: &mut Relay, shared: &Arc<Shared>) -> Option<El> {
+struct ShellContent {
+    tabs: El,
+    close: El,
+    sub_bar: Option<El>,
+    body: El,
+    next_tab: Option<ShellModal>,
+    keep_open: bool,
+}
+
+impl ShellContent {
+    fn compose(self, t: &Tokens, inline_close: bool) -> (El, Option<El>) {
+        let (top, header_close) = if inline_close {
+            (
+                container::strip_nowrap(t, [self.tabs, spacer(), self.close]),
+                None,
+            )
+        } else {
+            (self.tabs, Some(self.close))
+        };
+        let mut children = Vec::with_capacity(3);
+        children.push(top);
+        if let Some(bar) = self.sub_bar {
+            children.push(bar);
+        }
+        children.push(self.body);
+        (
+            relay_design::compact_col(t, children)
+                .min_w(0.0)
+                .min_h(0.0)
+                .basis(0.0)
+                .grow(1.0),
+            header_close,
+        )
+    }
+}
+
+fn build_shell_content(
+    ui: &mut Ui,
+    t: &Tokens,
+    active: ShellModal,
+    params: &Arc<RelayParams>,
+    shared: &Arc<Shared>,
+    state: &mut PopupState,
+) -> ShellContent {
     const FULL_CHANGELOG: &str = "https://github.com/Matari-Audio/relay/blob/main/CHANGELOG.md";
     const REPO_URL: &str = "https://github.com/Matari-Audio/relay";
+    let close = button(ui, t, "shell.close", "Close")
+        .label("Close")
+        .variant(Variant::Soft)
+        .ty(Type::Caption);
+    let keep_open = !close.clicked();
+    let mut tab = active;
+    let tabs = choice("shell.tab", &mut tab)
+        .options([
+            (ShellModal::About, "About"),
+            (ShellModal::Settings, "Settings"),
+            (ShellModal::Diagnostics, "Diagnostics"),
+        ])
+        .tabs()
+        .show(ui, t);
+    let next_tab = if tabs.changed {
+        if matches!(tab, ShellModal::Settings | ShellModal::Diagnostics) {
+            state.diagnostics_enabled = sync_diagnostics_setting(None);
+        }
+        Some(tab)
+    } else {
+        None
+    };
+    let tabs_el = tabs.el;
+    let (body_el, bar_el) = match active {
+        ShellModal::About => {
+            let md = {
+                #[cfg(test)]
+                {
+                    state.changelog_override.as_deref()
+                }
+                #[cfg(not(test))]
+                {
+                    None::<&str>
+                }
+            };
+            let owned;
+            let lines: &[String] = match md {
+                Some(s) => {
+                    owned = latest_changelog_lines(s);
+                    &owned
+                }
+                None => default_changelog_lines(),
+            };
+            let (lbl, tone) = if state.about_state.is_copied() {
+                ("Copied", Tone::Accent)
+            } else {
+                ("Copy", Tone::Ink)
+            };
+            let copy = button(ui, t, "about.copy", "Copy version info")
+                .content(ink_text(t, lbl, Type::Caption, Face::Body, t.tone(tone)))
+                .variant(Variant::Ghost)
+                .tone(tone)
+                .inline();
+            if copy.clicked() {
+                let info = BuildInfo::new("RELAY", env!("CARGO_PKG_VERSION"))
+                    .target(format!(
+                        "{}-{}",
+                        std::env::consts::ARCH,
+                        std::env::consts::OS
+                    ))
+                    .formats("CLAP · VST3 · AU");
+                let info = match option_env!("MOOSE_BUILD_GIT_SHA") {
+                    Some(rev) => info.revision(rev),
+                    None => info,
+                };
+                ui.set_clipboard(info.format_version_info());
+                state.about_state.mark_copied();
+            }
+            let full = button(ui, t, "changelog", "Open the full changelog")
+                .content(ink_text(
+                    t,
+                    "Changelog",
+                    Type::Caption,
+                    Face::Body,
+                    t.tone(Tone::Accent),
+                ))
+                .variant(Variant::Ghost)
+                .tone(Tone::Accent)
+                .inline()
+                .role("link");
+            if full.clicked() {
+                open_url(FULL_CHANGELOG);
+            }
+            let ver = label(t, format!("v{}", env!("CARGO_PKG_VERSION")))
+                .ty(Type::Caption)
+                .face(Face::Mono)
+                .tone(Tone::Dim)
+                .el();
+            let bar = container::strip_nowrap(t, [ver, spacer(), copy.el(), full.el()]);
+            let notes = lines.iter().enumerate().map(|(i, l)| {
+                label(t, format!("·  {l}"))
+                    .ty(Type::Caption)
+                    .tone(Tone::Dim)
+                    .el()
+                    .wrap_text()
+                    .w(Len::Pct(100.0))
+                    .min_w(0.0)
+                    .id(format!("note-{i}"))
+            });
+            (relay_design::notes_list(t, notes), Some(bar))
+        }
+        ShellModal::Settings => {
+            let mut std_ui = *params.standard_ui.read().unwrap_or_else(|e| e.into_inner());
+            let app = choice("style", &mut std_ui)
+                .options([(false, "Pixel"), (true, "Standard")])
+                .show(ui, t);
+            if app.changed {
+                *params
+                    .standard_ui
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = std_ui;
+            }
+            let appearance = container::strip_nowrap(
+                t,
+                [
+                    label(t, "Appearance").ty(Type::Body).tone(Tone::Ink).el(),
+                    spacer(),
+                    app.el,
+                ],
+            )
+            .min_h(t.size.control);
+            let (diag_row, toggled) = diagnostics_opt_out_row(
+                ui,
+                t,
+                "settings.common.diagnostics",
+                &mut state.diagnostics_enabled,
+            );
+            state.diagnostics_enabled = sync_diagnostics_setting(toggled);
+            (relay_design::compact_col(t, [appearance, diag_row]), None)
+        }
+        ShellModal::Diagnostics => {
+            let (net, role) = (
+                shared.net(),
+                if shared.hosting.load(Relaxed) {
+                    "Host"
+                } else {
+                    "Member"
+                },
+            );
+            let (peers, rate, latency, kbps) = (
+                shared.peers.load(Relaxed),
+                shared.rate.load(Relaxed),
+                shared.latency.load(Relaxed),
+                shared.bitrate.load(Relaxed) / 1000,
+            );
+            let ds = if state.diagnostics_enabled {
+                "on"
+            } else {
+                "off"
+            };
+            let sys_info = format!(
+                "RELAY {} | {}-{} | role={role} net={net:?} peers={peers} rate={rate}Hz bitrate={kbps}kbps latency={latency}f | diagnostics={ds}",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::ARCH,
+                std::env::consts::OS
+            );
+            let severity = match net {
+                Net::Taken | Net::Denied => ActivitySeverity::Error,
+                Net::Offline | Net::RateMismatch => ActivitySeverity::Warning,
+                _ => ActivitySeverity::Info,
+            };
+            let activity = [ActivityItem::new(
+                "link",
+                severity,
+                format!("{role} · {net:?} · {peers} peer(s) · {kbps} kbps · diag {ds}"),
+            )];
+            let (metrics, target) = (
+                DiagnosticsMetrics::default(),
+                ReportTarget::GitHubIssue {
+                    repo_url: REPO_URL.into(),
+                    label: Some("Report issue".into()),
+                },
+            );
+            let out = diagnostics_panel(
+                ui,
+                t,
+                &mut state.diag_state,
+                &DiagnosticsSpec {
+                    id: "diag",
+                    sys_info: &sys_info,
+                    metrics: &metrics,
+                    activity: &activity,
+                    report_target: &target,
+                },
+            );
+            if let Some(DiagnosticsAction::OpenIssue { url, .. }) = out.action {
+                open_url(&url);
+            }
+            (out.el, None)
+        }
+        ShellModal::None | ShellModal::License => (spacer(), None),
+    };
+    ShellContent {
+        tabs: tabs_el,
+        close: close.el(),
+        sub_bar: bar_el,
+        body: body_el,
+        next_tab,
+        keep_open,
+    }
+}
+
+fn build_shell_overlay(ui: &mut Ui, t: &Tokens, v: &mut Relay, shared: &Arc<Shared>) -> Option<El> {
     let vp = ui.viewport().resolve().layout_size;
     let (max_w, max_h) = clamped_modal_bounds(
         (vp.w, vp.h),
@@ -762,205 +1273,13 @@ fn build_shell_overlay(ui: &mut Ui, t: &Tokens, v: &mut Relay, shared: &Arc<Shar
     );
     let (mut next, mut shell) = (v.local.shell.active(), v.local.shell);
     let overlay = shell.render_with(ui, t, true, |ui, active| {
-        let close = button(ui, t, "shell.close", "Close")
-            .label("Close")
-            .variant(Variant::Soft)
-            .ty(Type::Caption)
-            .inline();
-        let keep_open = !close.clicked();
-        let mut tab = active;
-        let tabs = choice("shell.tab", &mut tab)
-            .options([
-                (ShellModal::About, "About"),
-                (ShellModal::Settings, "Settings"),
-                (ShellModal::Diagnostics, "Diagnostics"),
-            ])
-            .tabs()
-            .show(ui, t);
-        if tabs.changed {
+        let mut st = v.popup_state.borrow_mut();
+        let sc = build_shell_content(ui, t, active, &v.params, shared, &mut st);
+        if let Some(tab) = sc.next_tab {
             next = tab;
-            if matches!(tab, ShellModal::Settings | ShellModal::Diagnostics) {
-                v.local.diagnostics_enabled = sync_diagnostics_setting(None);
-            }
         }
-        let body = match active {
-            ShellModal::About => {
-                let md = {
-                    #[cfg(test)]
-                    {
-                        v.changelog_override.as_deref()
-                    }
-                    #[cfg(not(test))]
-                    {
-                        None::<&str>
-                    }
-                };
-                let owned;
-                let lines: &[String] = match md {
-                    Some(s) => {
-                        owned = latest_changelog_lines(s);
-                        &owned
-                    }
-                    None => default_changelog_lines(),
-                };
-                let (lbl, tone) = if v.local.about_state.is_copied() {
-                    ("Copied", Tone::Accent)
-                } else {
-                    ("Copy", Tone::Ink)
-                };
-                let copy = button(ui, t, "about.copy", "Copy version info")
-                    .content(ink_text(t, lbl, Type::Caption, Face::Body, t.tone(tone)))
-                    .variant(Variant::Ghost)
-                    .tone(tone)
-                    .inline();
-                if copy.clicked() {
-                    let info = BuildInfo::new("RELAY", env!("CARGO_PKG_VERSION"))
-                        .target(format!(
-                            "{}-{}",
-                            std::env::consts::ARCH,
-                            std::env::consts::OS
-                        ))
-                        .formats("CLAP · VST3 · AU");
-                    let info = match option_env!("MOOSE_BUILD_GIT_SHA") {
-                        Some(rev) => info.revision(rev),
-                        None => info,
-                    };
-                    ui.set_clipboard(info.format_version_info());
-                    v.local.about_state.mark_copied();
-                }
-                let full = button(ui, t, "changelog", "Open the full changelog")
-                    .content(ink_text(
-                        t,
-                        "Changelog",
-                        Type::Caption,
-                        Face::Body,
-                        t.tone(Tone::Accent),
-                    ))
-                    .variant(Variant::Ghost)
-                    .tone(Tone::Accent)
-                    .inline()
-                    .role("link");
-                if full.clicked() {
-                    open_url(FULL_CHANGELOG);
-                }
-                let ver = label(t, format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el();
-                let bar =
-                    container::strip_nowrap(t, [tabs.el, spacer(), ver, copy.el(), full.el()]);
-                let notes = lines.iter().enumerate().map(|(i, l)| {
-                    label(t, format!("·  {l}"))
-                        .ty(Type::Caption)
-                        .tone(Tone::Dim)
-                        .el()
-                        .wrap_text()
-                        .w(Len::Pct(100.0))
-                        .min_w(0.0)
-                        .id(format!("note-{i}"))
-                });
-                relay_design::compact_col(t, [bar, relay_design::notes_list(t, notes)])
-            }
-            ShellModal::Settings => {
-                let mut std_ui = *v
-                    .params
-                    .standard_ui
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                let app = choice("style", &mut std_ui)
-                    .options([(false, "Pixel"), (true, "Standard")])
-                    .show(ui, t);
-                if app.changed {
-                    *v.params
-                        .standard_ui
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) = std_ui;
-                }
-                let appearance = container::strip_nowrap(
-                    t,
-                    [
-                        label(t, "Appearance").ty(Type::Body).tone(Tone::Ink).el(),
-                        spacer(),
-                        app.el,
-                    ],
-                )
-                .min_h(t.size.control);
-                let (diag_row, toggled) = diagnostics_opt_out_row(
-                    ui,
-                    t,
-                    "settings.common.diagnostics",
-                    &mut v.local.diagnostics_enabled,
-                );
-                v.local.diagnostics_enabled = sync_diagnostics_setting(toggled);
-                relay_design::compact_col(t, [tabs.el, appearance, diag_row])
-            }
-            ShellModal::Diagnostics => {
-                let (net, role) = (
-                    shared.net(),
-                    if shared.hosting.load(Relaxed) {
-                        "Host"
-                    } else {
-                        "Member"
-                    },
-                );
-                let (peers, rate, latency, kbps) = (
-                    shared.peers.load(Relaxed),
-                    shared.rate.load(Relaxed),
-                    shared.latency.load(Relaxed),
-                    shared.bitrate.load(Relaxed) / 1000,
-                );
-                let ds = if v.local.diagnostics_enabled {
-                    "on"
-                } else {
-                    "off"
-                };
-                let sys_info = format!(
-                    "RELAY {} | {}-{} | role={role} net={net:?} peers={peers} rate={rate}Hz bitrate={kbps}kbps latency={latency}f | diagnostics={ds}",
-                    env!("CARGO_PKG_VERSION"),
-                    std::env::consts::ARCH,
-                    std::env::consts::OS
-                );
-                let severity = match net {
-                    Net::Taken | Net::Denied => ActivitySeverity::Error,
-                    Net::Offline | Net::RateMismatch => ActivitySeverity::Warning,
-                    _ => ActivitySeverity::Info,
-                };
-                let activity = [ActivityItem::new(
-                    "link",
-                    severity,
-                    format!("{role} · {net:?} · {peers} peer(s) · {kbps} kbps · diag {ds}"),
-                )];
-                let (metrics, target) = (
-                    DiagnosticsMetrics::default(),
-                    ReportTarget::GitHubIssue {
-                        repo_url: REPO_URL.into(),
-                        label: Some("Report issue".into()),
-                    },
-                );
-                let out = diagnostics_panel(
-                    ui,
-                    t,
-                    &mut v.local.diag_state,
-                    &DiagnosticsSpec {
-                        id: "diag",
-                        sys_info: &sys_info,
-                        metrics: &metrics,
-                        activity: &activity,
-                        report_target: &target,
-                    },
-                );
-                if let Some(DiagnosticsAction::OpenIssue { url, .. }) = out.action {
-                    open_url(&url);
-                }
-                relay_design::compact_col(t, [tabs.el, out.el])
-            }
-            ShellModal::None | ShellModal::License => spacer(),
-        }
-        .min_w(0.0)
-        .min_h(0.0)
-        .basis(0.0)
-        .grow(1.0);
+        let keep_open = sc.keep_open;
+        let (body, close_el) = sc.compose(t, false);
         let title = match active {
             ShellModal::About => "About",
             ShellModal::Settings => "Settings",
@@ -968,15 +1287,7 @@ fn build_shell_overlay(ui: &mut Ui, t: &Tokens, v: &mut Relay, shared: &Arc<Shar
             ShellModal::None | ShellModal::License => "",
         };
         (
-            modal_card(
-                t,
-                "shell.modal",
-                title,
-                Some(close.el()),
-                body,
-                max_w,
-                max_h,
-            ),
+            modal_card(t, "shell.modal", title, close_el, body, max_w, max_h),
             None,
             keep_open,
         )
@@ -1042,16 +1353,20 @@ fn build_editor(params: Arc<RelayParams>, prefs_path: Option<PathBuf>) -> Plugin
     let wake_slot: Arc<Mutex<Option<moose_morf::WakeHandle>>> = Arc::default();
     let ctx_slot: Arc<Mutex<Option<PluginContext>>> = Arc::default();
     let (view_wake, view_ctx) = (Arc::clone(&wake_slot), Arc::clone(&ctx_slot));
-    let ed = PluginEditor::from_bounds("RELAY", HOST_BOUNDS, move |ctx: PluginContext| {
-        let slot = Arc::clone(&view_wake);
-        ctx.set_editor_waker(Some(Arc::new(move || {
-            if let Some(w) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                w.wake();
-            }
-        })));
-        *view_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
-        Relay::new(Arc::clone(&params), Some(ctx))
-    });
+    let ed = PluginEditor::from_bounds_with_windows(
+        "RELAY",
+        HOST_BOUNDS,
+        move |ctx: PluginContext, wins: EditorWindows| {
+            let slot = Arc::clone(&view_wake);
+            ctx.set_editor_waker(Some(Arc::new(move || {
+                if let Some(w) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    w.wake();
+                }
+            })));
+            *view_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
+            Relay::new_with_windows(Arc::clone(&params), Some(ctx), wins)
+        },
+    );
     let (ed, has_prefs) = match prefs_path {
         Some(p) => (
             ed.with_persisted_size_at(p.clone()),
@@ -1601,8 +1916,8 @@ mod tests {
                 for size in [MIN_SIZE, SIZE] {
                     let p = params();
                     *p.standard_ui.write().unwrap() = standard;
-                    let mut view = Relay::new(p, None);
-                    view.changelog_override = md.map(str::to_owned);
+                    let view = Relay::new(p, None);
+                    view.popup_state.borrow_mut().changelog_override = md.map(str::to_owned);
                     let mut h = Harness::new(view, size);
                     h.click("shell::brand");
                     h.frame(Input::default());
@@ -1902,7 +2217,8 @@ mod tests {
         let p = params();
         let mut h = Harness::new(Relay::new(Arc::clone(&p), None), SIZE);
         assert!(
-            h.view.local.shell.active() == ShellModal::None && h.view.local.diagnostics_enabled
+            h.view.local.shell.active() == ShellModal::None
+                && h.view.popup_state.borrow().diagnostics_enabled
         );
         h.click("shell::brand");
         h.frame(Input::default());
@@ -1913,7 +2229,7 @@ mod tests {
                 .is_some_and(|s| s.contains(env!("CARGO_PKG_VERSION")))
         );
         h.frame(Input::default());
-        assert!(h.view.local.about_state.is_copied());
+        assert!(h.view.popup_state.borrow().about_state.is_copied());
         h.click("shell.tab:1");
         h.frame(Input::default());
         assert_eq!(h.view.local.shell.active(), ShellModal::Settings);
@@ -1924,7 +2240,8 @@ mod tests {
             h.click("settings.common.diagnostics");
             h.frame(Input::default());
             assert!(
-                h.view.local.diagnostics_enabled == want && sync_diagnostics_setting(None) == want
+                h.view.popup_state.borrow().diagnostics_enabled == want
+                    && sync_diagnostics_setting(None) == want
             );
         }
         h.click("shell.tab:2");
@@ -1936,7 +2253,7 @@ mod tests {
                 .is_some_and(|s| s.contains("RELAY") && s.contains("diagnostics=on"))
         );
         h.frame(Input::default());
-        assert!(h.view.local.diag_state.is_copied());
+        assert!(h.view.popup_state.borrow().diag_state.is_copied());
         h.key(Key::Escape);
         h.frame(Input::default());
         assert_eq!(h.view.local.shell.active(), ShellModal::None);
@@ -1999,6 +2316,116 @@ mod tests {
                 "{txt:?} {proj:?}"
             );
         }
+    }
+
+    #[test]
+    fn native_popup_host_opens_switches_closes_and_falls_back_cleanly() {
+        use moose_morf::{NativeWindow, PluginWindowManager, WindowId};
+
+        let first_open_id = |mgr: &PluginWindowManager| {
+            (1..=64u32)
+                .filter_map(WindowId::new)
+                .find(|&id| mgr.is_open(id))
+        };
+
+        // 1. Unsupported caps (windows: false) falls back immediately to embedded modal_card.
+        let p_fb = params();
+        let mut h_fb = Harness::new(
+            Relay::new_with_windows(
+                p_fb,
+                None,
+                EditorWindows::headless(moose_morf::WindowCaps::default()),
+            ),
+            SIZE,
+        );
+        h_fb.click("shell::settings");
+        h_fb.frame(Input::default());
+        assert_eq!(h_fb.view.local.shell.active(), ShellModal::Settings);
+        assert!(h_fb.view.popup_state.borrow().active.is_none());
+        assert!(h_fb.ui.rect("shell.modal").is_some());
+        h_fb.key(Key::Escape);
+        h_fb.frame(Input::default());
+        assert_eq!(h_fb.view.local.shell.active(), ShellModal::None);
+
+        // 2. Supported caps (windows: true) uses PopupWindowHost for native OS floating window.
+        let caps = moose_morf::WindowCaps {
+            windows: true,
+            transient: true,
+            positioning: true,
+            backdrop: Backdrop::Opaque,
+        };
+        let mut owner = NativeWindow::open(ParentWindow::Headless, SIZE.0, SIZE.1, "RELAY")
+            .expect("open headless owner");
+        owner.set_work_area(Some((0, 0, 1920, 1080)));
+        owner.set_window_caps(caps);
+        let mut mgr = PluginWindowManager::new(caps);
+        let wins = EditorWindows::headless(caps);
+
+        let p = params();
+        let mut h = Harness::new(Relay::new_with_windows(p, None, wins.clone()), SIZE);
+        h.click("shell::settings");
+        assert!(wins.flush_into(&mut mgr, &owner));
+        assert_eq!(mgr.count(), 1);
+        assert_eq!(
+            h.view.local.shell.active(),
+            ShellModal::None,
+            "native popup mode must not render embedded modal scrim"
+        );
+        let id = first_open_id(&mgr).expect("settings popup window open");
+        assert_eq!(
+            mgr.window(id).and_then(NativeWindow::headless_title),
+            Some("RELAY — Settings")
+        );
+
+        // Reconcile into Open state, then switch tab via popup state -> title updates live on same id.
+        h.frame(Input::default());
+        h.view.popup_state.borrow_mut().active = Some(ShellModal::About);
+        h.frame(Input::default());
+        assert!(wins.flush_into(&mut mgr, &owner));
+        assert_eq!(mgr.count(), 1);
+        assert_eq!(first_open_id(&mgr), Some(id));
+        assert_eq!(
+            mgr.window(id).and_then(NativeWindow::headless_title),
+            Some("RELAY — About")
+        );
+
+        // Switch to Diagnostics -> title updates live again.
+        h.view.popup_state.borrow_mut().active = Some(ShellModal::Diagnostics);
+        h.frame(Input::default());
+        assert!(wins.flush_into(&mut mgr, &owner));
+        assert_eq!(
+            mgr.window(id).and_then(NativeWindow::headless_title),
+            Some("RELAY — Diagnostics")
+        );
+
+        // OS close button (CloseRequested) clears state and does not reopen.
+        mgr.window_mut(id)
+            .expect("open child window")
+            .push_event(NativeEvent::CloseRequested);
+        let _ = mgr.tick_all(1.0 / 60.0);
+        assert!(!mgr.is_open(id));
+        assert!(wins.sync_from(&mut mgr));
+        assert!(h.view.changed());
+        h.frame(Input::default());
+        assert!(h.view.popup_state.borrow().active.is_none());
+        assert_eq!(h.view.active_dialog(), None);
+        assert!(!wins.flush_into(&mut mgr, &owner));
+        assert_eq!(mgr.count(), 0);
+
+        // Reopening via brand opens About and clicking brand again closes it cleanly.
+        h.click("shell::brand");
+        assert!(wins.flush_into(&mut mgr, &owner));
+        assert_eq!(mgr.count(), 1);
+        let id2 = first_open_id(&mgr).expect("about popup reopened");
+        assert_eq!(
+            mgr.window(id2).and_then(NativeWindow::headless_title),
+            Some("RELAY — About")
+        );
+        h.frame(Input::default());
+        h.click("shell::brand");
+        assert!(wins.flush_into(&mut mgr, &owner));
+        assert_eq!(mgr.count(), 0);
+        assert_eq!(h.view.active_dialog(), None);
     }
 
     #[test]
