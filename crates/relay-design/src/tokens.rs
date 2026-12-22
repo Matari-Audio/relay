@@ -17,7 +17,8 @@ const ICONS: &[u8] = include_bytes!("../../../plugin/assets/material-symbols-rel
 /// Material Symbols Outlined glyphs in the cut icon font.
 pub mod icon {
     pub const COPY: char = '\u{E14D}';
-    pub const DICE: char = '\u{EB40}';
+    pub const REFRESH: char = '\u{E5D5}';
+    pub const SETTINGS: char = '\u{E8B8}';
     pub const EYE: char = '\u{E8F4}';
     pub const EYE_OFF: char = '\u{E8F5}';
     pub const CHECK: char = '\u{E668}';

@@ -8,7 +8,7 @@ pub mod tokens;
 
 pub use tokens::{ASPECT_RATIO, DESIGN_SIZE, Design, MAX_SIZE, MIN_SIZE, SIZE, icon};
 
-use morf::prelude::{Align, El, Font, Len};
+use morf::prelude::{Align, El, Font, Len, spacer};
 use morf_kit::plane::{Role, Skin};
 use morf_kit::{Face, Tokens, Tone, Type, art, container, ink_text};
 
@@ -33,7 +33,7 @@ pub fn mark(t: &Tokens, time: f32, live: bool, pixel: bool) -> El {
     )
 }
 
-/// The RELAY brand lockup (animated mark + wordmark) for the shell bar.
+/// The RELAY brand lockup (animated mark + wordmark) for the header bar.
 #[must_use]
 pub fn brand(t: &Tokens, time: f32, live: bool, pixel: bool) -> El {
     container::strip_nowrap(
@@ -43,6 +43,13 @@ pub fn brand(t: &Tokens, time: f32, live: bool, pixel: bool) -> El {
             ink_text(t, "RELAY", Type::Title, Face::Brand, t.tone(Tone::Ink)),
         ],
     )
+}
+
+/// Flat header bar sitting directly on the canvas with no panel fill or inset side padding.
+#[must_use]
+pub fn header_bar(t: &Tokens, start: El, end: impl IntoIterator<Item = El>) -> El {
+    let trailing = container::strip_nowrap(&with_rhythm(t, t.space.xs), end);
+    container::strip_nowrap(t, [start, spacer(), trailing]).min_h(t.size.control)
 }
 
 /// Compact column using `t.space.xxs` spacing for RELAY's 156px-tall layout.
