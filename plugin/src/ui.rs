@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use moose_core::editor::{Editor, PluginContext};
 use moose_morf::kit::{append_plugin_utm, open_url, sync_diagnostics_setting};
@@ -29,9 +29,9 @@ use morf_kit_data::{Ballistics, db_scale, meter, peak_readout, stereo, stereo_w}
 use morf_kit_entry::{Commit, field, text_field};
 use morf_kit_overlay::clamped_modal_bounds;
 use morf_kit_shell::{
-    AboutState, ActivityItem, ActivitySeverity, BuildInfo, DiagnosticsAction, DiagnosticsMetrics,
-    DiagnosticsSpec, DiagnosticsState, PluginShellOverlay, ReportTarget, ShellModal,
-    diagnostics_opt_out_row, diagnostics_panel, modal_card, parse_changelog, plugin_shell,
+    AboutState, ActivityItem, ActivitySeverity, BuildInfo, CopyFlash, DiagnosticsAction,
+    DiagnosticsMetrics, DiagnosticsSpec, DiagnosticsState, PluginShellOverlay, ReportTarget,
+    ShellModal, diagnostics_opt_out_row, diagnostics_panel, parse_changelog, plugin_shell,
 };
 use relay_core::{Net, Peak, Shared};
 use relay_design::Design;
@@ -146,7 +146,7 @@ struct Local {
     mic_panel: bool,
     show_password: bool,
     show_address: bool,
-    copied: Option<Instant>,
+    copied: CopyFlash,
     live: bool,
     mic_scroll: usize,
 }
@@ -158,7 +158,7 @@ impl Default for Local {
             mic_panel: false,
             show_password: false,
             show_address: false,
-            copied: None,
+            copied: CopyFlash::default(),
             live: false,
             mic_scroll: 0,
         }
@@ -416,7 +416,7 @@ impl morf::host::View for Relay {
         let mut rails = self.rails.iter().chain(self.mic_rails.values().flatten());
         let st = self.popup_state.borrow();
         self.local.live
-            || self.local.copied.is_some()
+            || self.local.copied.active()
             || st.about_state.is_copied()
             || st.diag_state.is_copied()
             || rails.any(Ballistics::animating)
@@ -452,7 +452,6 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         ui.set_default_font(font);
     }
     let shared = Arc::clone(&v.shared);
-    let now = Instant::now();
 
     sync_and_clean(&shared.room, &mut v.room, &mut v.synced_room);
     let room = text_field("room", &mut v.room)
@@ -501,24 +500,53 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     rows.push(pass.el);
 
     let mut on = v.p.norm(P::Mode) > 0.0;
-    let mode_switch = choice("mode", &mut on)
-        .options([(false, "Off"), (true, "Connect")])
-        .show(ui, t);
-    if mode_switch.changed || (enter_room && !on) {
-        on |= enter_room;
-        v.p.set(P::Mode, if on { 0.5 } else { 0.0 });
-    }
-    let picked = match (on, shared.hosting.load(Relaxed)) {
+    let net = shared.net();
+    let peers = shared.peers.load(Relaxed);
+    let hosting = shared.hosting.load(Relaxed);
+    let picked = match (on, hosting) {
         (false, _) => 0,
         (true, true) => 1,
         (true, false) => 2,
     };
-    let peers = shared.peers.load(Relaxed);
+    let (lit, status) = match (picked, net) {
+        (0, _) | (_, Net::Idle) => (Tone::Dim, "Off".to_owned()),
+        (1, Net::Taken) => (Tone::Danger, "Room taken, reroll".into()),
+        (_, Net::Denied) => (Tone::Danger, "Wrong password".into()),
+        (_, Net::RateMismatch) => (Tone::Warning, "Sample rates differ".into()),
+        (1, Net::Offline) if peers == 0 => (Tone::Warning, "LAN only".into()),
+        (1, _) if peers == 0 => (Tone::Ink, "Waiting for members".into()),
+        (1, _) => (Tone::Accent, format!("{peers} connected")),
+        (_, Net::Lan) => (Tone::Accent, "Live · LAN".into()),
+        (_, Net::Internet) => (Tone::Accent, "Live · Internet".into()),
+        (_, Net::Offline) => (Tone::Warning, "Searching LAN".into()),
+        _ => (Tone::Ink, "Searching".into()),
+    };
+    let live = lit == Tone::Accent;
+    let on_label = match (on, live) {
+        (false, _) => "Connect",
+        (true, false) => "On",
+        (true, true) => "Live",
+    };
+    let is_live_on = on && live;
+    let mut mode_choice = choice("mode", &mut on).options([(false, "Off"), (true, on_label)]);
+    if is_live_on {
+        mode_choice = mode_choice.accent();
+    }
+    let mode_switch = mode_choice.show(ui, t);
+    if mode_switch.changed || (enter_room && !on) {
+        on |= enter_room;
+        v.p.set(P::Mode, if on { 0.5 } else { 0.0 });
+    }
+    let picked = match (on, hosting) {
+        (false, _) => 0,
+        (true, true) => 1,
+        (true, false) => 2,
+    };
 
     let quality = if picked == 0 {
         spacer()
     } else {
-        let rate = if shared.net() == Net::Internet {
+        let rate = if net == Net::Internet {
             format!("{}/", shared.bitrate.load(Relaxed) / 1000)
         } else {
             String::new()
@@ -536,25 +564,16 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         1 => {
             let slug = relay_core::slug(&v.room);
             let url = format!("https://{}/{slug}", relay_core::SITE);
-            if v.local
-                .copied
-                .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(1500))
-            {
-                v.local.copied = None;
-            }
             if activated(ui, "copy") {
                 ui.set_clipboard(url.clone());
-                v.local.copied = Some(now);
+                v.local.copied.mark();
             }
+            let copied = v.local.copied.poll_active(ui);
             let copy = icon_button(
                 ui,
                 t,
                 "copy",
-                if v.local.copied.is_some() {
-                    CHECK
-                } else {
-                    COPY
-                },
+                if copied { CHECK } else { COPY },
                 "Copy link",
             );
             let link = button(ui, t, "link", "Open the listen page")
@@ -571,20 +590,16 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
                 ));
             }
             let ink = link.ink();
-            let text = if pixel {
-                ink_text(t, "OPEN LISTEN PAGE", Type::Micro, Face::Head, ink)
-            } else {
-                row([
-                    ink_text(
-                        t,
-                        format!("{}/", relay_core::SITE),
-                        Type::Caption,
-                        Face::Body,
-                        t.tone(Tone::Dim),
-                    ),
-                    ink_text(t, slug, Type::Caption, Face::Body, ink),
-                ])
-            };
+            let text = row([
+                ink_text(
+                    t,
+                    format!("{}/", relay_core::SITE),
+                    Type::Caption,
+                    Face::Body,
+                    t.tone(Tone::Dim),
+                ),
+                ink_text(t, slug, Type::Caption, Face::Body, ink),
+            ]);
             rows.push(field(
                 t,
                 LINK,
@@ -593,7 +608,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
                 copy.el(),
             ));
             v.local.show_address ^= activated(ui, "lan");
-            let mask = if pixel { '•' } else { '·' };
+            let mask = '•';
             let address: String = Shared::text(&shared.address)
                 .chars()
                 .map(|c| {
@@ -631,23 +646,10 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         _ => spacer(),
     };
 
-    let (lit, status) = match (picked, shared.net()) {
-        (0, _) | (_, Net::Idle) => (Tone::Dim, "Off".to_owned()),
-        (1, Net::Taken) => (Tone::Danger, "Room taken, reroll".into()),
-        (_, Net::Denied) => (Tone::Danger, "Wrong password".into()),
-        (_, Net::RateMismatch) => (Tone::Warning, "Sample rates differ".into()),
-        (1, Net::Offline) if peers == 0 => (Tone::Warning, "LAN only".into()),
-        (1, _) if peers == 0 => (Tone::Ink, "Waiting for members".into()),
-        (1, _) => (Tone::Accent, format!("{peers} connected")),
-        (_, Net::Lan) => (Tone::Accent, "Live · LAN".into()),
-        (_, Net::Internet) => (Tone::Accent, "Live · Internet".into()),
-        (_, Net::Offline) => (Tone::Warning, "Searching LAN".into()),
-        _ => (Tone::Ink, "Searching".into()),
-    };
-    v.local.live = lit == Tone::Accent;
+    v.local.live = live;
 
     let sources = shared.talkers.lock().unwrap().len();
-    let talk = (picked == 1).then(|| {
+    let talk = if picked == 1 {
         if activated(ui, "mics") {
             v.local.mic_panel = !v.local.mic_panel;
             if v.local.mic_panel {
@@ -672,7 +674,9 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
             .tone(Tone::Accent)
             .inline()
             .el()
-    });
+    } else {
+        spacer().w(t.size.line).h(t.size.line).grow(0.0)
+    };
 
     let brand_btn = button(ui, t, "shell::brand", "RELAY")
         .content(relay_design::brand(
@@ -704,12 +708,8 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         v.toggle_dialog(ShellModal::Settings);
     }
 
-    let mut header_end = Vec::with_capacity(3);
-    if let Some(talk_btn) = talk {
-        header_end.push(talk_btn);
-    }
-    header_end.extend([mode_switch.el, settings_btn.el()]);
-    let header = relay_design::header_bar(t, brand_btn.el(), header_end);
+    let header =
+        relay_design::header_bar(t, brand_btn.el(), [talk, mode_switch.el, settings_btn.el()]);
 
     let body = if picked == 1 && v.local.mic_panel {
         microphones(ui, t, v)
@@ -733,7 +733,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     let left = container::group(t, [header, body]).min_w(0.0);
     let meters = meters(ui, t, v);
     if picked != 1 {
-        v.local.copied = None;
+        v.local.copied.clear();
     }
     let want_native = v
         .popup_state
@@ -1002,8 +1002,8 @@ fn meter_toggle(
     let on = flip(ui, v);
     let (variant, tone) = match (on, latch) {
         (true, true) => (Variant::Solid, active),
-        (true, false) => (Variant::Outline, active),
-        (false, _) => (Variant::Outline, Tone::Dim),
+        (true, false) => (Variant::Soft, active),
+        (false, _) => (Variant::Ghost, Tone::Dim),
     };
     button(ui, t, id, name)
         .icon(if on { on_g } else { off_g })
@@ -1115,13 +1115,17 @@ fn build_shell_content(
                 .tone(tone)
                 .inline();
             if copy.clicked() {
+                #[cfg(target_os = "macos")]
+                const FORMATS: &str = "CLAP · VST3 · AU";
+                #[cfg(not(target_os = "macos"))]
+                const FORMATS: &str = "CLAP · VST3";
                 let info = BuildInfo::new("RELAY", env!("CARGO_PKG_VERSION"))
                     .target(format!(
                         "{}-{}",
                         std::env::consts::ARCH,
                         std::env::consts::OS
                     ))
-                    .formats("CLAP · VST3 · AU");
+                    .formats(FORMATS);
                 let info = match option_env!("MOOSE_BUILD_GIT_SHA") {
                     Some(rev) => info.revision(rev),
                     None => info,
@@ -1267,7 +1271,7 @@ fn build_shell_overlay(ui: &mut Ui, t: &Tokens, v: &mut Relay, shared: &Arc<Shar
     let vp = ui.viewport().resolve().layout_size;
     let (max_w, max_h) = clamped_modal_bounds(
         (vp.w, vp.h),
-        (DESIGN_SIZE.0 as f32, DESIGN_SIZE.1 as f32),
+        (vp.w, vp.h),
         (t.space.xl, t.space.xl),
         t.space.l,
     );
@@ -1279,7 +1283,7 @@ fn build_shell_overlay(ui: &mut Ui, t: &Tokens, v: &mut Relay, shared: &Arc<Shar
             next = tab;
         }
         let keep_open = sc.keep_open;
-        let (body, close_el) = sc.compose(t, false);
+        let (body, _close_el) = sc.compose(t, true);
         let title = match active {
             ShellModal::About => "About",
             ShellModal::Settings => "Settings",
@@ -1287,7 +1291,7 @@ fn build_shell_overlay(ui: &mut Ui, t: &Tokens, v: &mut Relay, shared: &Arc<Shar
             ShellModal::None | ShellModal::License => "",
         };
         (
-            modal_card(t, "shell.modal", title, close_el, body, max_w, max_h),
+            relay_design::modal_frame(t, "shell.modal", title, body, max_w, max_h),
             None,
             keep_open,
         )
@@ -1417,6 +1421,7 @@ mod tests {
     use morf::prelude::{Button, Buttons, Input, Key, PointerInput, Size, Vec2};
     use morf::renderer::{Pixmap, SoftwareRenderer};
     use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     fn params() -> Arc<RelayParams> {
         Arc::new(RelayParams::default())
@@ -2454,9 +2459,9 @@ mod tests {
                     let want = t.tone(t.chrome.focus_ring).to_srgb_rgba8();
                     let idle = render_pm(&mut ui, &mut view, SIZE, scale);
                     let r = ui.rect(id).unwrap();
-                    let inset = !toggled || param == P::Passthrough;
+                    let inset = !toggled;
                     let dy = if inset { 0.75 } else { -0.75 };
-                    let (sx, sy) = ((r.x + r.w * 0.5) * scale, (r.y + dy) * scale);
+                    let (sx, sy) = ((r.x + (r.w * 0.2).max(4.5)) * scale, (r.y + dy) * scale);
                     let before = sample(&idle, sx, sy);
                     ui.focus(id);
                     let focused = render_pm(&mut ui, &mut view, SIZE, scale);

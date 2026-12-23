@@ -5,33 +5,33 @@
 use morf::prelude::{Color, Font};
 use morf::theme::{ColorTokens, ThemeSpec, derive};
 use morf_kit::{Faces, Palette, Radii, Shape, Sizes, Strokes, Tokens, Tone, TypeScale};
+use morf_kit_data::s2_icons::s2_icon_font;
 
 const GSF_BODY: &[u8] = include_bytes!("../../../plugin/assets/google-sans-flex-body.ttf");
 const GSF_HEAD: &[u8] = include_bytes!("../../../plugin/assets/google-sans-flex-head.ttf");
 const GEIST_MONO: &[u8] = include_bytes!("../../../plugin/assets/geist-mono-regular.ttf");
 const GEIST_MONO_SEMI: &[u8] = include_bytes!("../../../plugin/assets/geist-mono-semibold.ttf");
 const GEIST_PIXEL: &[u8] = include_bytes!("../../../plugin/assets/geist-pixel-square.ttf");
-/// Material Symbols Outlined (static wght=500, opsz=20, non-rounded), subset to the glyphs below.
-const ICONS: &[u8] = include_bytes!("../../../plugin/assets/material-symbols-relay.ttf");
 
-/// Material Symbols Outlined glyphs in the cut icon font.
+/// Adobe Spectrum 2 icon glyphs from `morf-kit-data::s2_icons`.
 pub mod icon {
-    pub const COPY: char = '\u{E14D}';
-    pub const REFRESH: char = '\u{E5D5}';
-    pub const SETTINGS: char = '\u{E8B8}';
-    pub const EYE: char = '\u{E8F4}';
-    pub const EYE_OFF: char = '\u{E8F5}';
-    pub const CHECK: char = '\u{E668}';
-    pub const HASH: char = '\u{E9EF}';
-    pub const LINK: char = '\u{E250}';
-    pub const LOCK: char = '\u{E899}';
-    pub const WIFI: char = '\u{E63E}';
-    pub const MIC: char = '\u{E31D}';
-    pub const MIC_OFF: char = '\u{E02B}';
-    pub const SPEAKER: char = '\u{E050}';
-    pub const SPEAKER_OFF: char = '\u{E04F}';
-    pub const THRU: char = '\u{E5C8}';
-    pub const HEADPHONES: char = '\u{F01F}';
+    use morf_kit_data::s2_icons::S2Icon;
+
+    pub const COPY: char = S2Icon::Copy.codepoint();
+    pub const REFRESH: char = S2Icon::Refresh.codepoint();
+    pub const SETTINGS: char = S2Icon::Settings.codepoint();
+    pub const EYE: char = S2Icon::Eye.codepoint();
+    pub const EYE_OFF: char = S2Icon::EyeOff.codepoint();
+    pub const CHECK: char = S2Icon::Check.codepoint();
+    pub const HASH: char = S2Icon::Grid.codepoint();
+    pub const LINK: char = S2Icon::Link.codepoint();
+    pub const LOCK: char = S2Icon::Lock.codepoint();
+    pub const WIFI: char = S2Icon::AudioWave.codepoint();
+    pub const MIC: char = S2Icon::Microphone.codepoint();
+    pub const MIC_OFF: char = S2Icon::MicrophoneOff.codepoint();
+    pub const SPEAKER: char = S2Icon::VolumeHigh.codepoint();
+    pub const SPEAKER_OFF: char = S2Icon::VolumeOff.codepoint();
+    pub const THRU: char = S2Icon::ChevronRight.codepoint();
 }
 
 /// Classic 1.0x design canvas, reduced aspect ratio, opening size (1.4x), and drag-to-scale bounds.
@@ -94,13 +94,13 @@ impl Design {
         let (geist_pixel, geist_mono, icons) = (
             load("Geist Pixel Square", GEIST_PIXEL),
             load("Geist Mono", GEIST_MONO),
-            load("Material Symbols Outlined", ICONS),
+            Some(s2_icon_font()),
         );
         let base = Tokens::studio();
         let size = Sizes {
             line: 14.0,
             control: 24.0,
-            rail: 13.5,
+            rail: 14.0,
             thumb: 3.0,
             icon: 14.0,
             ..Sizes::derive(&base.text, &base.space)

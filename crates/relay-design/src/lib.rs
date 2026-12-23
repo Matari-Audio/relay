@@ -8,17 +8,9 @@ pub mod tokens;
 
 pub use tokens::{ASPECT_RATIO, DESIGN_SIZE, Design, MAX_SIZE, MIN_SIZE, SIZE, icon};
 
-use morf::prelude::{Align, El, Font, Len, spacer};
+use morf::prelude::{A11y, Align, El, Font, Len, spacer};
 use morf_kit::plane::{Role, Skin};
 use morf_kit::{Face, Tokens, Tone, Type, art, container, ink_text};
-
-/// Copies `t` with `space.m` set to `unit` so `morf_kit::container` helpers keep RELAY's tight
-/// cadence inside the 156px-tall utility window without raw `.gap(...)` calls.
-fn with_rhythm(t: &Tokens, unit: f32) -> Tokens {
-    let mut out = t.clone();
-    out.space.m = unit;
-    out
-}
 
 /// The RELAY mark at `time` seconds, a line high; `live` ripples it. The Pixel look snaps it to
 /// whole pixels.
@@ -37,7 +29,7 @@ pub fn mark(t: &Tokens, time: f32, live: bool, pixel: bool) -> El {
 #[must_use]
 pub fn brand(t: &Tokens, time: f32, live: bool, pixel: bool) -> El {
     container::strip_nowrap(
-        &with_rhythm(t, t.space.xs),
+        t,
         [
             mark(t, time, live, pixel),
             ink_text(t, "RELAY", Type::Title, Face::Brand, t.tone(Tone::Ink)),
@@ -48,30 +40,31 @@ pub fn brand(t: &Tokens, time: f32, live: bool, pixel: bool) -> El {
 /// Flat header bar sitting directly on the canvas with no panel fill or inset side padding.
 #[must_use]
 pub fn header_bar(t: &Tokens, start: El, end: impl IntoIterator<Item = El>) -> El {
-    let trailing = container::strip_nowrap(&with_rhythm(t, t.space.xs), end);
+    let trailing = container::strip_nowrap(t, end);
     container::strip_nowrap(t, [start, spacer(), trailing]).min_h(t.size.control)
 }
 
-/// Compact column using `t.space.xxs` spacing for RELAY's 156px-tall layout.
+/// Compact column using `container::group` rhythm.
 #[must_use]
 pub fn compact_col(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
-    container::group(&with_rhythm(t, t.space.xxs), children)
+    container::group(t, children)
 }
 
 /// Tight strip of return-source controls (`strip_w` cadence), borderless recessed plane.
 #[must_use]
 pub fn strip_frame(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
-    let inner = container::strip_nowrap(&with_rhythm(t, t.space.xxs), children)
+    let inner = container::strip_nowrap(t, children)
         .pad(t.space.xxs)
         .align(Align::Stretch);
     Skin::new(Role::Inset).apply(t, inner)
 }
 
-/// Main two-column stage: flexible left pane beside the fixed meter column.
+/// Main two-column stage: flexible left pane beside the fixed meter column, with right clearance
+/// for the bottom-right window resize grip.
 #[must_use]
 pub fn stage(t: &Tokens, left: El, meters: El) -> El {
     container::strip_nowrap(t, [left.basis(0.0).grow(1.0).clip(), meters])
-        .pad(t.space.s)
+        .pad((t.space.s, t.space.xl, t.space.s, t.space.s))
         .align(Align::Stretch)
 }
 
@@ -87,7 +80,7 @@ pub fn meters_frame(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
 /// Scrollable changelog list with right gutter clearance for wrapped notes.
 #[must_use]
 pub fn notes_list(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
-    container::group(&with_rhythm(t, t.space.hair), children)
+    container::group(t, children)
         .pad((0.0, t.space.m, 0.0, 0.0))
         .scroll_y()
         .id("notes")
@@ -95,6 +88,21 @@ pub fn notes_list(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
         .min_h(0.0)
         .basis(0.0)
         .grow(1.0)
+}
+
+/// Compact floating modal frame for the embedded fallback overlay (single tab-and-close header row,
+/// overlay plane with no outer border or redundant title bar).
+#[must_use]
+pub fn modal_frame(t: &Tokens, id: &str, title: &str, body: El, max_w: f32, max_h: f32) -> El {
+    container::popover(t, [body])
+        .w(Len::Pct(100.0))
+        .h(Len::Pct(100.0))
+        .max_w(max_w)
+        .max_h(max_h)
+        .min_w(0.0)
+        .min_h(0.0)
+        .a11y(A11y::new(title, "dialog"))
+        .id(id)
 }
 
 /// Root surface for a native OS floating popup dialog (overlay plane, no scrim or outer box).
