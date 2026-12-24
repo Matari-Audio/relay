@@ -8,7 +8,7 @@ pub mod tokens;
 
 pub use tokens::{ASPECT_RATIO, DESIGN_SIZE, MAX_SIZE, MIN_SIZE, SIZE, icon};
 
-use morf::prelude::{A11y, Align, El, Len};
+use morf::prelude::{Align, El, Len};
 use morf_kit::plane::{Role, Skin};
 use morf_kit::{Tokens, container};
 
@@ -60,48 +60,6 @@ pub fn meters_frame(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
 #[must_use]
 pub fn meter_toggles_row(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
     container::cells(t, children)
-}
-
-/// Scrollable changelog list with right gutter clearance for wrapped notes.
-#[must_use]
-pub fn notes_list(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
-    container::group(t, children)
-        .pad((0.0, t.space.m, 0.0, 0.0))
-        .scroll_y()
-        .id("notes")
-        .min_w(0.0)
-        .min_h(0.0)
-        .basis(0.0)
-        .grow(1.0)
-}
-
-/// Compact floating modal frame for the embedded fallback overlay (single tab-and-close header row,
-/// overlay plane with no outer border or redundant title bar).
-#[must_use]
-pub fn modal_frame(t: &Tokens, id: &str, title: &str, body: El, max_w: f32, max_h: f32) -> El {
-    container::popover(t, [body])
-        .w(Len::Pct(100.0))
-        .h(Len::Pct(100.0))
-        .max_w(max_w)
-        .max_h(max_h)
-        .min_w(0.0)
-        .min_h(0.0)
-        .a11y(A11y::new(title, "dialog"))
-        .id(id)
-}
-
-/// Root surface for a native OS floating popup dialog (overlay plane, no scrim or outer box).
-#[must_use]
-pub fn dialog_frame(t: &Tokens, body: El) -> El {
-    let inner = container::group(t, [body])
-        .pad(t.space.m)
-        .w(Len::Pct(100.0))
-        .h(Len::Pct(100.0))
-        .min_w(0.0)
-        .min_h(0.0)
-        .align(Align::Stretch)
-        .id("shell.dialog");
-    Skin::new(Role::Modal).apply(t, inner)
 }
 
 /// The width of the meter column: IN and OUT pairs with the scale between them.
