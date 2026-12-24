@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0 (2026-12-24)
+
+<!-- Categories: feat: | fix: | improvement: | optimization: (keep internal framework/DSP details in CHANGELOG.internal.md) -->
+- feat: **Unified dark studio interface (plugin + web player)** — Refreshed both the RELAY plugin and the browser listen page (`relay.matari-audio.com`) with our unified dark studio palette, crisp 0px geometry, full-width header bar, calm neutral mode switch, and solid tonal controls.
+- improvement: **Clearer controls & audio-source access** — Moved the audio-sources microphone button right beside the Off/Live switch, replaced hollow icon buttons with solid tonal controls across the header, meters, and dialogs, and simplified the meter dB scale (`0 / -12 / -24 / -48`).
+
 ## 0.6.4
 
 <!-- Categories: feat: | fix: | improvement: | optimization: -->
