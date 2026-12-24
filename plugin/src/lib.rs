@@ -93,7 +93,7 @@ pub(crate) fn fit_editor_size(w: u32, h: u32) -> (u32, u32) {
         h,
         ui::MIN_SIZE,
         ui::MAX_SIZE,
-        ui::HOST_BOUNDS.effective_aspect_ratio(),
+        ui::HOST_BOUNDS.aspect_ratio,
     )
 }
 

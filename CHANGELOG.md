@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- improvement: Resizing the window is steady now. Text and controls stay sharp and no longer jump by a pixel while you drag the corner.
+- fix: The window opens faster on Windows, and a computer that has more than one graphics card now uses the one that can show the window.
+
 ## 0.7.0 (2026-12-24)
 
 <!-- Categories: feat: | fix: | improvement: | optimization: (keep internal framework/DSP details in CHANGELOG.internal.md) -->
