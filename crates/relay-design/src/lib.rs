@@ -1,47 +1,26 @@
 #![forbid(unsafe_code)]
-//! `relay-design`: RELAY's whole design system. [`tokens`] holds every value (palette, faces,
-//! type, space, sizes, the mark's geometry); this file composes kit primitives into the parts
+//! `relay-design`: RELAY's design system on MORF 2's Adobe Spectrum 2 dark foundation.
+//! [`tokens`] holds the theme seed and bounds; this file composes kit primitives into the parts
 //! only RELAY has. The editor (`plugin/src/ui.rs`) composes these and kit components; it draws
-//! nothing itself (tools/check-design-system.py).
+//! nothing itself (`tools/check-design-system.py`).
 
 pub mod tokens;
 
-pub use tokens::{ASPECT_RATIO, DESIGN_SIZE, Design, MAX_SIZE, MIN_SIZE, SIZE, icon};
+pub use tokens::{ASPECT_RATIO, DESIGN_SIZE, MAX_SIZE, MIN_SIZE, SIZE, icon};
 
-use morf::prelude::{A11y, Align, El, Font, Len, spacer};
+use morf::prelude::{A11y, Align, El, Len};
 use morf_kit::plane::{Role, Skin};
-use morf_kit::{Face, Tokens, Tone, Type, art, container, ink_text};
+use morf_kit::{Tokens, container};
 
-/// The RELAY mark at `time` seconds, a line high; `live` ripples it. The Pixel look snaps it to
-/// whole pixels.
+/// Top workspace bar: Matari wordmark + mode switch on the left,
+/// utility actions on the right, separated from the stage by `plugin_shell(...).seams()`.
 #[must_use]
-pub fn mark(t: &Tokens, time: f32, live: bool, pixel: bool) -> El {
-    art(
-        t,
-        tokens::mark_shapes(time, live),
-        (tokens::MARK_VIEW, tokens::MARK_VIEW),
-        (t.size.line, t.size.line),
-        pixel,
-    )
-}
-
-/// The RELAY brand lockup (animated mark + wordmark) for the header bar.
-#[must_use]
-pub fn brand(t: &Tokens, time: f32, live: bool, pixel: bool) -> El {
-    container::strip_nowrap(
-        t,
-        [
-            mark(t, time, live, pixel),
-            ink_text(t, "RELAY", Type::Title, Face::Brand, t.tone(Tone::Ink)),
-        ],
-    )
-}
-
-/// Flat header bar sitting directly on the canvas with no panel fill or inset side padding.
-#[must_use]
-pub fn header_bar(t: &Tokens, start: El, end: impl IntoIterator<Item = El>) -> El {
-    let trailing = container::strip_nowrap(t, end);
-    container::strip_nowrap(t, [start, spacer(), trailing]).min_h(t.size.control)
+pub fn top_bar(
+    t: &Tokens,
+    start: impl IntoIterator<Item = El>,
+    end: impl IntoIterator<Item = El>,
+) -> El {
+    container::bar(t, start, end).pad((t.space.l, t.space.s))
 }
 
 /// Compact column using `container::group` rhythm.
@@ -59,12 +38,12 @@ pub fn strip_frame(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
     Skin::new(Role::Inset).apply(t, inner)
 }
 
-/// Main two-column stage: flexible left pane beside the fixed meter column, with right clearance
-/// for the bottom-right window resize grip.
+/// Main two-column stage under the top bar: flexible left pane beside the fixed meter column,
+/// with right clearance for the bottom-right window resize grip.
 #[must_use]
 pub fn stage(t: &Tokens, left: El, meters: El) -> El {
     container::strip_nowrap(t, [left.basis(0.0).grow(1.0).clip(), meters])
-        .pad((t.space.s, t.space.xl, t.space.s, t.space.s))
+        .pad((t.space.s, t.space.xl, t.space.s, t.space.l))
         .align(Align::Stretch)
 }
 
@@ -75,6 +54,12 @@ pub fn meters_frame(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
         .w(meters_w(t))
         .h(Len::Pct(100.0))
         .id("meters")
+}
+
+/// Flush horizontal strip of meter toggle cells matching [`meters_w`].
+#[must_use]
+pub fn meter_toggles_row(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
+    container::cells(t, children)
 }
 
 /// Scrollable changelog list with right gutter clearance for wrapped notes.
@@ -119,12 +104,6 @@ pub fn dialog_frame(t: &Tokens, body: El) -> El {
     Skin::new(Role::Modal).apply(t, inner)
 }
 
-/// The `Ui` default font: the body face at the body size.
-#[must_use]
-pub fn default_font(t: &Tokens) -> Option<Font> {
-    t.fonts.body.clone().map(|f| f.with_size(t.text.body))
-}
-
 /// The width of the meter column: IN and OUT pairs with the scale between them.
 #[must_use]
 pub fn meters_w(t: &Tokens) -> f32 {
@@ -145,51 +124,24 @@ pub fn strip_w(t: &Tokens) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use morf_kit::Shape;
+    use morf_kit::{Tone, contrast_ratio};
 
     use super::*;
 
-    /// Axiom: the mark is a dot and two chevrons; while live they move with time and fade with
-    /// their kick, at rest they hold still and opaque.
+    /// Axiom: Spectrum 2 tokens fill every face role, use crisp 0px corners, and pass WCAG AA.
     #[test]
-    fn mark_keeps_dot_and_two_moving_chevrons() {
-        let (still, moving) = (
-            tokens::mark_shapes(0.0, true),
-            tokens::mark_shapes(0.3, true),
-        );
-        assert_eq!(still.len(), 3);
+    fn spectrum2_tokens_fill_faces_and_contrast() {
+        let t = tokens::load();
+        let f = &t.fonts;
         assert!(
-            matches!(still[0], Shape::Dot { .. })
-                && still[1..].iter().all(|s| matches!(s, Shape::Line { .. }))
+            [&f.body, &f.mono, &f.head, &f.brand, &f.icons]
+                .iter()
+                .all(|f| f.is_some())
         );
-        assert_ne!(still, moving, "live chevrons move");
-        assert_eq!(
-            tokens::mark_shapes(0.0, false),
-            tokens::mark_shapes(0.3, false),
-            "at rest it holds still"
-        );
-    }
-
-    /// Axiom: both looks fill every face role, share the palette, and differ in faces and corners.
-    #[test]
-    fn looks_share_palette_and_differ_in_faces_and_corners() {
-        let d = Design::load();
-        let (std, px) = (d.get(false), d.get(true));
-        for t in [std, px] {
-            let f = &t.fonts;
-            assert!(
-                [&f.body, &f.mono, &f.head, &f.brand, &f.icons]
-                    .iter()
-                    .all(|f| f.is_some())
-            );
-        }
-        assert_eq!(std.color, px.color);
-        assert_eq!(std.size, px.size);
-        assert!(std.size.line >= std.size.icon);
-        assert_ne!(
-            std.fonts.head.as_ref().map(|f| f.family.clone()),
-            px.fonts.head.as_ref().map(|f| f.family.clone())
-        );
-        assert!(px.radius.control < std.radius.control);
+        assert_eq!(t.radius.control, 0.0);
+        assert_eq!(t.radius.panel, 0.0);
+        assert_eq!(t.radius.pill, 0.0);
+        assert!(contrast_ratio(t.tone(Tone::Ink), t.tone(Tone::Canvas)) >= 4.5);
+        assert!(contrast_ratio(t.tone(Tone::Accent), t.tone(Tone::Canvas)) >= 3.0);
     }
 }

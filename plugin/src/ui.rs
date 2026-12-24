@@ -24,21 +24,22 @@ use morf_kit::{
     Bind, Face, Ranged, Tokens, Tone, Type, activated, container, dot, flip, ink_text, label,
     vertical_label,
 };
-use morf_kit_controls::{FaderStyle, Variant, button, choice, fader, icon_button, stepped};
-use morf_kit_data::{Ballistics, db_scale, meter, peak_readout, stereo, stereo_w};
+use morf_kit_controls::{FaderStyle, Variant, button, choice, fader, s2_glyph, stepped};
+use morf_kit_data::studio_fonts::use_studio_fonts;
+use morf_kit_data::{Ballistics, S2Icon, db_scale, meter, peak_readout, stereo, stereo_w};
 use morf_kit_entry::{Commit, field, text_field};
 use morf_kit_overlay::clamped_modal_bounds;
 use morf_kit_shell::{
     AboutState, ActivityItem, ActivitySeverity, BuildInfo, CopyFlash, DiagnosticsAction,
     DiagnosticsMetrics, DiagnosticsSpec, DiagnosticsState, PluginShellOverlay, ReportTarget,
-    ShellModal, diagnostics_opt_out_row, diagnostics_panel, parse_changelog, plugin_shell,
+    ShellModal, diagnostics_opt_out_row, diagnostics_panel, matari, parse_changelog, plugin_shell,
 };
 use relay_core::{Net, Peak, Shared};
-use relay_design::Design;
 use relay_design::icon::{
     CHECK, COPY, EYE, EYE_OFF, HASH, LINK, LOCK, MIC, MIC_OFF, REFRESH, SETTINGS, SPEAKER,
     SPEAKER_OFF, THRU, WIFI,
 };
+use relay_design::tokens;
 pub(crate) use relay_design::{DESIGN_SIZE, MAX_SIZE, MIN_SIZE, SIZE};
 
 use crate::{P, RelayParams};
@@ -50,7 +51,7 @@ pub(crate) const HOST_BOUNDS: HostBounds = HostBounds::new(DESIGN_SIZE, MIN_SIZE
 const FLOOR: f32 = -60.0;
 const GAIN: (f32, f32) = (-24.0, 12.0);
 const FIELD_MAX_CHARS: usize = 64;
-const MARKS: [i32; 5] = [0, -6, -12, -24, -48];
+const MARKS: [i32; 4] = [0, -12, -24, -48];
 const UNITY: f64 = -GAIN.0 as f64 / (GAIN.1 - GAIN.0) as f64;
 
 fn fader_style(thumb: Tone, mark: Tone) -> FaderStyle {
@@ -169,9 +170,8 @@ pub(crate) struct Relay {
     params: Arc<RelayParams>,
     shared: Arc<Shared>,
     p: Params<P>,
-    design: Design,
+    tokens: Tokens,
     colors: ColorTokens,
-    born: Instant,
     last: Instant,
     room: String,
     password: String,
@@ -208,8 +208,8 @@ impl Relay {
     ) -> Self {
         let shared = Arc::clone(&params.link.0);
         let (room, password) = (Shared::text(&shared.room), Shared::text(&shared.password));
-        let design = Design::load();
-        let colors = design.color_tokens();
+        let tokens = tokens::load();
+        let colors = tokens.color_tokens();
         let now = Instant::now();
         let popups = PopupWindowHost::new(supports_native_popups(&wins));
         Self {
@@ -220,9 +220,8 @@ impl Relay {
             p: Params::new(params.clone(), params.link.2.clone(), ctx),
             params,
             shared,
-            design,
+            tokens,
             colors,
-            born: now,
             last: now,
             rails: [Ballistics::new(FLOOR); 4],
             last_bridge_meters: [0; 4],
@@ -297,7 +296,7 @@ impl Relay {
 struct RelayDialogView {
     params: Arc<RelayParams>,
     shared: Arc<Shared>,
-    design: Design,
+    tokens: Tokens,
     colors: ColorTokens,
     state: Rc<RefCell<PopupState>>,
     last_active: Option<ShellModal>,
@@ -320,17 +319,9 @@ impl RelayDialogView {
 
 impl morf::host::View for RelayDialogView {
     fn build(&mut self, ui: &mut Ui) -> El {
-        let pixel = !*self
-            .params
-            .standard_ui
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let t = self.design.get(pixel).clone();
-        let t = &t;
+        let t = &self.tokens;
         ui.set_color_tokens(&self.colors);
-        if let Some(font) = relay_design::default_font(t) {
-            ui.set_default_font(font);
-        }
+        use_studio_fonts(ui);
         let esc = ui.key_down(Key::Escape);
         let active = self.state.borrow().active.unwrap_or(ShellModal::None);
         let body = if is_shell_dialog(active) {
@@ -444,23 +435,22 @@ fn sync_and_clean(slot: &Mutex<String>, buf: &mut String, seen: &mut String) {
 fn build(ui: &mut Ui, v: &mut Relay) -> El {
     let _ = v.popups.poll(&v.wins);
     let _ = v.drain_popup_closes();
-    let pixel = !*v.params.standard_ui.read().unwrap();
-    let t = v.design.get(pixel).clone();
+    let t = v.tokens.clone();
     let t = &t;
     ui.set_color_tokens(&v.colors);
-    if let Some(font) = relay_design::default_font(t) {
-        ui.set_default_font(font);
-    }
+    use_studio_fonts(ui);
     let shared = Arc::clone(&v.shared);
 
     sync_and_clean(&shared.room, &mut v.room, &mut v.synced_room);
     let room = text_field("room", &mut v.room)
         .placeholder("Room name")
-        .icon(HASH)
+        .icon(tokens::glyph(HASH))
         .font(Face::Mono, Type::Caption)
         .max_len(FIELD_MAX_CHARS)
         .commit(Commit::Settled)
-        .action(REFRESH, "New room name", |s| *s = relay_core::room_name())
+        .action(tokens::glyph(REFRESH), "New room name", |s| {
+            *s = relay_core::room_name()
+        })
         .show(ui, t);
     if room.submitted {
         shared.set_text(&shared.room, &v.room);
@@ -484,11 +474,11 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     };
     let mut pass = text_field("pass", &mut v.password)
         .placeholder("Password (optional)")
-        .icon(LOCK)
+        .icon(tokens::glyph(LOCK))
         .font(pass_face, Type::Caption)
         .max_len(FIELD_MAX_CHARS)
         .commit(Commit::Settled)
-        .action(eye, eye_name, |_| *show = !*show);
+        .action(tokens::glyph(eye), eye_name, |_| *show = !*show);
     if !was_shown {
         pass = pass.secret();
     }
@@ -527,12 +517,10 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         (true, false) => "On",
         (true, true) => "Live",
     };
-    let is_live_on = on && live;
-    let mut mode_choice = choice("mode", &mut on).options([(false, "Off"), (true, on_label)]);
-    if is_live_on {
-        mode_choice = mode_choice.accent();
-    }
-    let mode_switch = mode_choice.show(ui, t);
+    let mode_switch = choice("mode", &mut on)
+        .options([(false, "Off"), (true, on_label)])
+        .neutral()
+        .show(ui, t);
     if mode_switch.changed || (enter_room && !on) {
         on |= enter_room;
         v.p.set(P::Mode, if on { 0.5 } else { 0.0 });
@@ -569,13 +557,17 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
                 v.local.copied.mark();
             }
             let copied = v.local.copied.poll_active(ui);
-            let copy = icon_button(
-                ui,
-                t,
-                "copy",
-                if copied { CHECK } else { COPY },
-                "Copy link",
-            );
+            let copy_icon = if copied { CHECK } else { COPY };
+            let copy = button(ui, t, "copy", "Copy link")
+                .variant(if copied {
+                    Variant::Solid
+                } else {
+                    Variant::Soft
+                })
+                .tone(if copied { Tone::Accent } else { Tone::Ink })
+                .picture(t.size.control, |t, ink| {
+                    s2_glyph(t, copy_icon, ink, t.size.icon)
+                });
             let link = button(ui, t, "link", "Open the listen page")
                 .variant(Variant::Ghost)
                 .tone(Tone::Accent)
@@ -602,7 +594,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
             ]);
             rows.push(field(
                 t,
-                LINK,
+                tokens::glyph(LINK),
                 link.content(row([text, spacer()]).align(Align::Center).grow(1.0))
                     .el(),
                 copy.el(),
@@ -619,14 +611,17 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
                     }
                 })
                 .collect();
-            let lan = button(ui, t, "lan", "LAN address")
-                .icon(WIFI)
-                .label(address)
-                .face(Face::Mono)
-                .ty(Type::Micro)
-                .variant(Variant::Ghost)
-                .tone(Tone::Ink)
-                .inline();
+            let lan_btn = button(ui, t, "lan", "LAN address")
+                .variant(Variant::Soft)
+                .tone(Tone::Ink);
+            let lan_ink = lan_btn.ink();
+            let lan = lan_btn.content(container::strip_nowrap(
+                t,
+                [
+                    s2_glyph(t, WIFI, lan_ink, t.size.icon),
+                    ink_text(t, address, Type::Micro, Face::Mono, lan_ink),
+                ],
+            ));
             container::strip_nowrap(t, [quality, lan.el()])
         }
         2 => {
@@ -649,67 +644,65 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     v.local.live = live;
 
     let sources = shared.talkers.lock().unwrap().len();
-    let talk = if picked == 1 {
+    let talk = (picked == 1).then(|| {
         if activated(ui, "mics") {
             v.local.mic_panel = !v.local.mic_panel;
             if v.local.mic_panel {
                 v.close_dialogs();
             }
         }
-        let lit_btn = sources > 0 || v.local.mic_panel;
-        let count = if sources > 0 {
-            sources.to_string()
-        } else {
-            String::new()
-        };
-        button(ui, t, "mics", "Audio source levels")
-            .icon(SPEAKER)
-            .label(count)
-            .ty(Type::Caption)
-            .variant(if lit_btn {
-                Variant::Soft
+        let b = button(ui, t, "mics", "Audio source levels")
+            .variant(if v.local.mic_panel {
+                Variant::Solid
             } else {
-                Variant::Ghost
+                Variant::Soft
             })
-            .tone(Tone::Accent)
-            .inline()
+            .tone(if v.local.mic_panel {
+                Tone::Accent
+            } else {
+                Tone::Ink
+            });
+        let el = if sources > 0 {
+            let ink = b.ink();
+            b.content(container::strip_nowrap(
+                t,
+                [
+                    s2_glyph(t, MIC, ink, t.size.icon),
+                    ink_text(t, sources.to_string(), Type::Caption, Face::Mono, ink),
+                ],
+            ))
             .el()
-    } else {
-        spacer().w(t.size.line).h(t.size.line).grow(0.0)
-    };
+        } else {
+            b.picture(t.size.control, |t, ink| s2_glyph(t, MIC, ink, t.size.icon))
+                .el()
+        };
+        el.tip("Audio source levels")
+    });
 
-    let brand_btn = button(ui, t, "shell::brand", "RELAY")
-        .content(relay_design::brand(
-            t,
-            v.born.elapsed().as_secs_f32(),
-            v.local.live,
-            pixel,
-        ))
-        .variant(Variant::Ghost)
-        .inline();
-    if brand_btn.clicked() {
+    let (title, about_clicked) = matari::title(ui, t, "shell::brand", "RELAY");
+    if about_clicked {
         v.toggle_dialog(ShellModal::About);
     }
 
     let settings_open = v.active_dialog() == Some(ShellModal::Settings);
-    let settings_btn = icon_button(ui, t, "shell::settings", SETTINGS, "Settings")
+    let settings_btn = button(ui, t, "shell::settings", "Settings")
         .variant(if settings_open {
+            Variant::Solid
+        } else {
             Variant::Soft
-        } else {
-            Variant::Ghost
         })
-        .tone(if settings_open {
-            Tone::Accent
-        } else {
-            Tone::Dim
-        })
-        .inline();
+        .tone(Tone::Ink)
+        .picture(t.size.control, |t, ink| {
+            s2_glyph(t, SETTINGS, ink, t.size.icon)
+        });
     if settings_btn.clicked() {
         v.toggle_dialog(ShellModal::Settings);
     }
-
-    let header =
-        relay_design::header_bar(t, brand_btn.el(), [talk, mode_switch.el, settings_btn.el()]);
+    let mut top_start = Vec::with_capacity(3);
+    top_start.push(title);
+    top_start.push(mode_switch.el);
+    top_start.extend(talk);
+    let top_bar = relay_design::top_bar(t, top_start, [settings_btn.el().tip("Settings")]);
 
     let body = if picked == 1 && v.local.mic_panel {
         microphones(ui, t, v)
@@ -730,7 +723,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
             .basis(0.0)
             .grow(1.0)
     };
-    let left = container::group(t, [header, body]).min_w(0.0);
+    let left = body.min_w(0.0);
     let meters = meters(ui, t, v);
     if picked != 1 {
         v.local.copied.clear();
@@ -741,10 +734,10 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         .active
         .filter(|&m| is_shell_dialog(m));
     let overlay = if let Some(modal) = want_native {
-        let (params, shared, design, colors, state) = (
+        let (params, shared, tokens, colors, state) = (
             Arc::clone(&v.params),
             Arc::clone(&shared),
-            v.design.clone(),
+            v.tokens.clone(),
             v.colors,
             Rc::clone(&v.popup_state),
         );
@@ -754,7 +747,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
                 Box::new(RelayDialogView {
                     params: Arc::clone(&params),
                     shared: Arc::clone(&shared),
-                    design: design.clone(),
+                    tokens: tokens.clone(),
                     colors,
                     state: Rc::clone(&state),
                     last_active: Some(modal),
@@ -776,6 +769,8 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     };
     v.last_dialog_active = v.popup_state.borrow().active;
     plugin_shell("shell", relay_design::stage(t, left, meters))
+        .top(top_bar)
+        .seams()
         .overlay(overlay)
         .el(ui, t)
 }
@@ -860,12 +855,12 @@ fn microphones(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
             let (variant, tone, verb) = if muted {
                 (Variant::Solid, Tone::Danger, "Unmute")
             } else {
-                (Variant::Soft, Tone::Accent, "Mute")
+                (Variant::Soft, Tone::Ink, "Mute")
             };
-            let mute = icon_button(ui, t, &mute_id, icon, format!("{verb} {name}"))
+            let mute = button(ui, t, &mute_id, format!("{verb} {name}"))
                 .variant(variant)
                 .tone(tone)
-                .inline()
+                .picture(t.size.line, |t, ink| s2_glyph(t, icon, ink, t.size.icon))
                 .el();
             let rail = relay_design::compact_col(
                 t,
@@ -948,41 +943,41 @@ fn meters(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
         rail(ui, P::Output, ol, or, muted[1]),
     ])
     .align(Align::Stretch);
-    let toggles = row([
-        meter_toggle(
-            ui,
-            t,
-            &mut v.p.bind(P::MuteInput),
-            SPEAKER_OFF,
-            SPEAKER,
-            Tone::Danger,
-            true,
-            "Mute input",
-            pair,
-        ),
-        meter_toggle(
-            ui,
-            t,
-            &mut v.p.bind(P::Passthrough),
-            THRU,
-            THRU,
-            Tone::Accent,
-            false,
-            "Pass local input to output (THRU)",
-            scale,
-        ),
-        meter_toggle(
-            ui,
-            t,
-            &mut v.p.bind(P::MuteOutput),
-            SPEAKER_OFF,
-            SPEAKER,
-            Tone::Danger,
-            true,
-            "Mute output",
-            pair,
-        ),
-    ]);
+    let toggles = relay_design::meter_toggles_row(
+        t,
+        [
+            meter_toggle(
+                ui,
+                t,
+                &mut v.p.bind(P::MuteInput),
+                SPEAKER_OFF,
+                SPEAKER,
+                Tone::Danger,
+                "Mute input",
+                pair,
+            ),
+            meter_toggle(
+                ui,
+                t,
+                &mut v.p.bind(P::Passthrough),
+                THRU,
+                THRU,
+                Tone::Accent,
+                "Pass local input to output (THRU)",
+                scale,
+            ),
+            meter_toggle(
+                ui,
+                t,
+                &mut v.p.bind(P::MuteOutput),
+                SPEAKER_OFF,
+                SPEAKER,
+                Tone::Danger,
+                "Mute output",
+                pair,
+            ),
+        ],
+    );
     relay_design::meters_frame(t, [readouts, faders.basis(0.0).grow(1.0), toggles])
 }
 
@@ -991,28 +986,29 @@ fn meter_toggle(
     ui: &mut Ui,
     t: &Tokens,
     v: &mut impl morf_kit::Value,
-    on_g: char,
-    off_g: char,
+    on_g: S2Icon,
+    off_g: S2Icon,
     active: Tone,
-    latch: bool,
     name: &str,
     w: f32,
 ) -> El {
     let id = v.hit_id();
     let on = flip(ui, v);
-    let (variant, tone) = match (on, latch) {
-        (true, true) => (Variant::Solid, active),
-        (true, false) => (Variant::Soft, active),
-        (false, _) => (Variant::Ghost, Tone::Dim),
+    let (variant, tone) = if on {
+        (Variant::Solid, active)
+    } else {
+        (Variant::Soft, Tone::Ink)
     };
+    let icon = if on { on_g } else { off_g };
     button(ui, t, id, name)
-        .icon(if on { on_g } else { off_g })
         .variant(variant)
         .tone(tone)
-        .inline()
+        .picture(t.size.control, |t, ink| s2_glyph(t, icon, ink, t.size.icon))
         .role("switch")
         .el()
         .w(w)
+        .h(t.size.control)
+        .tip(name)
 }
 
 struct ShellContent {
@@ -1064,6 +1060,7 @@ fn build_shell_content(
     let close = button(ui, t, "shell.close", "Close")
         .label("Close")
         .variant(Variant::Soft)
+        .tone(Tone::Ink)
         .ty(Type::Caption);
     let keep_open = !close.clicked();
     let mut tab = active;
@@ -1074,6 +1071,7 @@ fn build_shell_content(
             (ShellModal::Diagnostics, "Diagnostics"),
         ])
         .tabs()
+        .neutral()
         .show(ui, t);
     let next_tab = if tabs.changed {
         if matches!(tab, ShellModal::Settings | ShellModal::Diagnostics) {
@@ -1110,10 +1108,14 @@ fn build_shell_content(
                 ("Copy", Tone::Ink)
             };
             let copy = button(ui, t, "about.copy", "Copy version info")
-                .content(ink_text(t, lbl, Type::Caption, Face::Body, t.tone(tone)))
-                .variant(Variant::Ghost)
+                .label(lbl)
+                .variant(if state.about_state.is_copied() {
+                    Variant::Solid
+                } else {
+                    Variant::Soft
+                })
                 .tone(tone)
-                .inline();
+                .ty(Type::Caption);
             if copy.clicked() {
                 #[cfg(target_os = "macos")]
                 const FORMATS: &str = "CLAP · VST3 · AU";
@@ -1134,16 +1136,10 @@ fn build_shell_content(
                 state.about_state.mark_copied();
             }
             let full = button(ui, t, "changelog", "Open the full changelog")
-                .content(ink_text(
-                    t,
-                    "Changelog",
-                    Type::Caption,
-                    Face::Body,
-                    t.tone(Tone::Accent),
-                ))
-                .variant(Variant::Ghost)
-                .tone(Tone::Accent)
-                .inline()
+                .label("Changelog")
+                .variant(Variant::Soft)
+                .tone(Tone::Ink)
+                .ty(Type::Caption)
                 .role("link");
             if full.clicked() {
                 open_url(FULL_CHANGELOG);
@@ -1167,25 +1163,7 @@ fn build_shell_content(
             (relay_design::notes_list(t, notes), Some(bar))
         }
         ShellModal::Settings => {
-            let mut std_ui = *params.standard_ui.read().unwrap_or_else(|e| e.into_inner());
-            let app = choice("style", &mut std_ui)
-                .options([(false, "Pixel"), (true, "Standard")])
-                .show(ui, t);
-            if app.changed {
-                *params
-                    .standard_ui
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()) = std_ui;
-            }
-            let appearance = container::strip_nowrap(
-                t,
-                [
-                    label(t, "Appearance").ty(Type::Body).tone(Tone::Ink).el(),
-                    spacer(),
-                    app.el,
-                ],
-            )
-            .min_h(t.size.control);
+            let _ = params;
             let (diag_row, toggled) = diagnostics_opt_out_row(
                 ui,
                 t,
@@ -1193,7 +1171,7 @@ fn build_shell_content(
                 &mut state.diagnostics_enabled,
             );
             state.diagnostics_enabled = sync_diagnostics_setting(toggled);
-            (relay_design::compact_col(t, [appearance, diag_row]), None)
+            (relay_design::compact_col(t, [diag_row]), None)
         }
         ShellModal::Diagnostics => {
             let (net, role) = (
@@ -1540,10 +1518,11 @@ mod tests {
                 h.rect("shell::brand"),
                 h.rect("status-dot")
             );
-            let (settings, roll) = (h.rect("shell::settings"), h.rect("room::action"));
+            let (settings, meters) = (h.rect("shell::settings"), h.rect("meters"));
             assert!(
-                ((settings.x + settings.w) - (roll.x + roll.w)).abs() < 8.0,
-                "settings aligns with right field action at {size:?}: settings={settings:?} roll={roll:?}"
+                settings.x + settings.w >= meters.x + meters.w - 4.0
+                    && settings.x + settings.w <= size.0 as f32,
+                "settings sits at the top-right edge of the full-width top bar at {size:?}: settings={settings:?} meters={meters:?}"
             );
             for p in [P::Input, P::Output] {
                 let (f, th) = (h.rect(&p.id()), h.rect(&format!("{}::thumb", p.id())));
@@ -1672,7 +1651,7 @@ mod tests {
                     SIZE.1,
                 );
             }
-            let bg = relay_design::tokens::palette().field.to_srgb_rgba8();
+            let bg = tokens::load().tone(Tone::Field).to_srgb_rgba8();
             for (id, want_name) in [("room", "Room name"), ("pass", "Password (optional)")] {
                 let r = ui.rect(id).unwrap();
                 let mut ink_px = 0usize;
@@ -1763,7 +1742,7 @@ mod tests {
             assert!(
                 near(
                     &px[..4],
-                    &relay_design::tokens::palette().canvas.to_srgb_rgba8(),
+                    &tokens::load().tone(Tone::Surface).to_srgb_rgba8(),
                     2
                 ),
                 "{tag}: {:?}",
@@ -1886,7 +1865,7 @@ mod tests {
                 &mut ed,
                 logical,
                 scale,
-                relay_design::tokens::palette().canvas.to_srgb_rgba8(),
+                tokens::load().tone(Tone::Surface).to_srgb_rgba8(),
             );
             assert_eq!(ed.check_size_constraint(100, 50), MIN_SIZE);
             assert_wakes(&mut ed, "bridge param", || {
@@ -2077,14 +2056,12 @@ mod tests {
         }
         b.click("settings", "shell.tab:1");
         assert_eq!(b.view.local.shell.active(), ShellModal::Settings);
-        b.snap("relay-settings-pixel-1x.png");
-        b.click("style", "style:1");
-        b.snap("relay-settings-standard-1x.png");
+        b.snap("relay-settings-1x.png");
         b.click("diag", "shell.tab:2");
         assert_eq!(b.view.local.shell.active(), ShellModal::Diagnostics);
-        b.snap("relay-diagnostics-standard-1x.png");
+        b.snap("relay-diagnostics-1x.png");
         b.click("about", "shell.tab:0");
-        b.snap("relay-about-standard-1x.png");
+        b.snap("relay-about-1x.png");
         b.step(
             "std-scroll",
             Input {
@@ -2244,9 +2221,6 @@ mod tests {
         h.click("shell.tab:1");
         h.frame(Input::default());
         assert_eq!(h.view.local.shell.active(), ShellModal::Settings);
-        h.click("style:1");
-        h.frame(Input::default());
-        assert!(*p.standard_ui.read().unwrap());
         for want in [false, true] {
             h.click("settings.common.diagnostics");
             h.frame(Input::default());
@@ -2455,7 +2429,7 @@ mod tests {
                     *p.standard_ui.write().unwrap() = standard;
                     p.set_normalized(param.into(), f64::from(u8::from(toggled)));
                     let (mut view, mut ui) = (Relay::new(p, None), Ui::default());
-                    let (id, t) = (view.p.bind(param).hit_id(), view.design.get(!standard));
+                    let (id, t) = (view.p.bind(param).hit_id(), &view.tokens);
                     let want = t.tone(t.chrome.focus_ring).to_srgb_rgba8();
                     let idle = render_pm(&mut ui, &mut view, SIZE, scale);
                     let r = ui.rect(id).unwrap();

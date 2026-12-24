@@ -1,82 +1,53 @@
 ---
 name: RELAY
-colors:
-  bg: "#101011"
-  field: "#1c1c1e"
-  hover: "#28282b"
-  line: "#3b3b3e"
-  well: "#0a0a0b"
-  text: "#f2f2f2"
-  dim: "#a4a4a9"
-  accent: "#c6ff1f"
-  ink: "#101011"
-  yellow: "#ffd21a"
-  red: "#ff2d46"
-radius: 1px Pixel, 4px Standard
+theme: Adobe Spectrum 2 dark (ThemeSpec gray-50 rgb(27,27,27), blue-900 rgb(86,129,255))
+radius: 0px (crisp Spectrum 2 corners)
 fonts:
-  pixel_heading: Geist Pixel Square
-  pixel_body: Geist Pixel Square
-  pixel_numbers: Geist Mono
-  standard_ui: Google Sans Flex
-  standard_numbers: Geist Mono
-  icons: Material Symbols Outlined
+  ui: Google Sans Flex (morf-kit-data::studio_fonts)
+  numbers: Geist Mono (morf-kit-data::studio_fonts)
+  icons: Adobe Spectrum 2 Icons (morf-kit-data::s2_icons)
 ---
 
-# Design System: RELAY Signal
+# Design System: RELAY (Spectrum 2 Dark)
 
-The live Matari Audio landing page supplies RELAY's color and type. The
-plugin editor and browser listen page use the same dark charcoal, lime signal,
-and pixel typography. The plugin also offers a saved Standard appearance:
-Google Sans Flex and Geist Mono with 4px corners, retaining the Signal palette.
+RELAY's plugin editor uses the unified Matari Audio Spectrum 2 dark design
+language on MORF 2:
+one `ThemeSpec -> tokens_from_style(&Style::STUDIO)` pipeline (`gray-50` ground,
+`blue-900` accent, `0px` corners), studio typography (`Google Sans Flex` +
+`Geist Mono`), neutral segmented selection, and solid tonal (`Variant::Soft`)
+icon buttons rendered with `s2_glyph`.
 
 ## Type and surfaces
 
-- **Pixel, default.** Geist Pixel Square carries the wordmark, headings, labels
-  and controls. Geist Mono carries crisp tabular numerals and room text.
-  Corners are 1px. Keep text large enough to read at the plugin's default
-  440×156 size and the browser card's content-sized width.
-- **Standard, plugin only.** Google Sans Flex carries words and Geist Mono
-  carries values. Corners are 4px. The setting is saved with the DAW project.
-- **Color.** Charcoal `bg`, darker meter `well`, one `field` fill and one
-  `hover` fill. Lime `accent` marks primary action, selection, live status,
-  logo and the low meter range. Use dark `ink` on lime. Yellow and red belong
-  to hot meter levels and warning/error states.
-- **Fonts.** Geist Mono and Geist Pixel Square ship under SIL OFL 1.1
-  (`Geist-OFL.txt`); Google Sans Flex ships under SIL OFL 1.1.
+- **Typography.** Google Sans Flex carries labels, controls, and headings in
+  sentence case (`morf_kit_data::studio_fonts`). Geist Mono carries tabular
+  numerals, room slugs, bitrates, latency, and LAN addresses.
+- **Surfaces & corners.** Four-layer neutral tonal ladder (`Well -> Canvas ->
+  Surface -> Raised -> Overlay`) with `0px` crisp corners and a flush hairline
+  seam separating the top bar from the workspace stage.
+- **Attention hierarchy.** Segmented controls (`Off | Live`, modal tabs) use
+  calm neutral selection (`.neutral()`). Action and toggle buttons use solid
+  tonal surfaces (`Variant::Soft` + `Tone::Ink`) at rest and `Variant::Solid`
+  (`Tone::Accent` / `Tone::Danger`) when active — never hollow `Variant::Ghost`
+  buttons with floating outlined icons.
 
 ## Editor
 
-- The header has Off / Connect. New instances connect automatically and a
-  committed room edit enters it; Share/Join are internal transport roles.
-- One flat panel (`440×156` design canvas, opened at `616×218` = `1.4×`, drag-to-scale
-  with locked `110:39` aspect ratio from `440×156` up to `1760×624` = `4×`): room,
-  password, link and status on the left; IN and OUT L/R meters with square non-rounded
-  gain handles (dimming and slightly desaturating meter energy above the handle) and
-  color-coded Material Symbols Outlined mute/thru icon toggles on the right.
-- The RELAY wordmark and Settings icon open About, Settings, and Diagnostics
-  in a native OS floating popup window (`RELAY — About`, `RELAY — Settings`,
-  `RELAY — Diagnostics`) when the host supports top-level plugin windows,
-  falling back automatically to the centered in-window overlay when native
-  windows are unavailable or refused. Pixel and Standard are the two explicit
-  choices. The microphone icon stays in the
-  header while sharing and opens listener strips. Each narrow charcoal strip
-  has a name and microphone mute button above live L/R level rails with the
-  same peak hold and gain fader as IN/OUT. A thin line across the rails marks
-  0 dB gain; the fader turns red above it. Gain spans -24…+12 dB; double click
-  restores 0 dB. A vertical wheel over the panel moves through overflowing
-  strips horizontally.
-- The logo is a circular dot sending two chevrons. While live, they ripple
-  outward on the original damped spring, one behind the other. Pixel mode
-  snaps their drawn coordinates to the pixel grid; Standard draws smoothly.
-- The output fader remains a white bar over the OUT rails so it stays visible
-  across the lime, yellow and red meter gradient.
+- **Top bar (`plugin_shell(...).top(bar).seams()`):** `MA | RELAY` wordmark
+  (`matari::title`, opens About) and `Off | Connect / Live` neutral switch on
+  the left; audio sources button (when hosting) and Settings gear on the right.
+- **Stage (`440×156` design canvas, opened at `616×218` = `1.4×`, drag-to-scale
+  with locked `110:39` aspect ratio up to `1760×624` = `4×`):** room, password,
+  listen link, and live status on the left; IN and OUT L/R meters with square
+  gain handles and solid tonal mute/thru buttons on the right.
+- **Shell modals:** About, Settings, and Diagnostics open in a native OS
+  floating popup window when supported, falling back automatically to the
+  centered in-window overlay.
+- **Audio sources panel:** When hosting, the speaker button toggles horizontal
+  return-source strips with live L/R meters, gain faders (-24…+12 dB), and
+  tonal mute buttons.
 
 ## Browser listen page
 
-- The card sizes to its content and stops at the available width. Grid tracks
-  may shrink to zero minimum so the mic picker and roster do not expand past
-  the card in Firefox. At very narrow widths, compact the dB readout.
-- The logo keeps its dot and two chevrons, and the live ripple respects
-  `prefers-reduced-motion`. The browser page always uses the Pixel appearance.
-- Keep room, password and listener name in one-piece fields, a single
-  Listen/Stop action, mic button, L/R meter and room roster. No nested cards.
+- The browser listen page (`apps/relay-web`) remains self-contained and sizes
+  to its content width.

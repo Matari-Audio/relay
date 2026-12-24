@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "RELAY's design system: Signal tokens, fonts and the brand mark, composed from the MORF 2 kits"
+description = "RELAY's design system: Spectrum 2 dark tokens and layout helpers on MORF 2"
 
 [dependencies]
 morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
