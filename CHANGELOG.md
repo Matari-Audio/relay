@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- feat: Choose your own background and accent colors in Settings. The plugin remembers them.
 - improvement: Resizing the window is steady now. Text and controls stay sharp and no longer jump by a pixel while you drag the corner.
 - fix: The window opens faster on Windows, and a computer that has more than one graphics card now uses the one that can show the window.
 - improvement: About, Settings and Diagnostics have the same clear layout as in our other plugins. Settings can now reduce motion and hide tooltips.

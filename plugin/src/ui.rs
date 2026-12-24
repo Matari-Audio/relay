@@ -22,8 +22,9 @@ use morf_kit_data::studio_fonts::use_studio_fonts;
 use morf_kit_data::{Ballistics, S2Icon, db_scale, meter, peak_readout, stereo, stereo_w};
 use morf_kit_entry::{Commit, field, text_field};
 use morf_kit_shell::{
-    AboutModal, ActivityItem, ActivitySeverity, CopyFlash, DiagnosticsModal, Pages, ReportTarget,
-    SettingsSpec, ShellHost, ShellModal, ShellPage, ShellWindows, matari, plugin_shell,
+    AboutModal, ActivityItem, ActivitySeverity, Colors, CopyFlash, DiagnosticsModal, Pages,
+    ReportTarget, SettingsSpec, ShellHost, ShellModal, ShellPage, ShellWindows, matari,
+    plugin_shell,
 };
 use relay_core::{Net, Peak, Shared};
 use relay_design::icon::{
@@ -83,20 +84,34 @@ fn link_state(s: &Shared, standard: bool) -> String {
 /// What RELAY shows in Settings, About and Diagnostics.
 struct Dialog {
     shared: Arc<Shared>,
+    theme: Colors,
     tokens: Tokens,
     colors: ColorTokens,
 }
 
-impl Pages for Dialog {
-    fn tokens(&mut self, ui: &mut Ui) -> Tokens {
+impl Dialog {
+    /// The look of every window, with the colours the user chose.
+    fn look(&mut self, ui: &mut Ui) -> Tokens {
+        if self.theme.apply(&mut self.tokens) {
+            self.colors = self.tokens.color_tokens();
+        }
         ui.set_color_tokens(&self.colors);
         use_studio_fonts(ui);
         self.tokens.clone()
     }
+}
 
-    fn page<'a>(&'a mut self, _: &mut Ui, _: &Tokens, modal: ShellModal) -> ShellPage<'a> {
+impl Pages for Dialog {
+    fn tokens(&mut self, ui: &mut Ui) -> Tokens {
+        self.look(ui)
+    }
+
+    fn page<'a>(&'a mut self, ui: &mut Ui, t: &Tokens, modal: ShellModal) -> ShellPage<'a> {
         match modal {
-            ShellModal::Settings => SettingsSpec::compact("settings").links().into(),
+            ShellModal::Settings => SettingsSpec::compact("settings")
+                .colors(ui, t, &mut self.theme)
+                .links()
+                .into(),
             ShellModal::Diagnostics => {
                 DiagnosticsModal::new("Diagnostics", None, link_facts(&self.shared))
                     .sys_info(format!(
@@ -187,8 +202,6 @@ pub(crate) struct Relay {
     params: Arc<RelayParams>,
     shared: Arc<Shared>,
     p: Params<P>,
-    tokens: Tokens,
-    colors: ColorTokens,
     last: Instant,
     room: String,
     password: String,
@@ -223,12 +236,12 @@ impl Relay {
         let shared = Arc::clone(&params.link.0);
         let (room, password) = (Shared::text(&shared.room), Shared::text(&shared.password));
         let tokens = tokens::load();
-        let colors = tokens.color_tokens();
         let now = Instant::now();
         let dialog = Dialog {
             shared: Arc::clone(&shared),
-            tokens: tokens.clone(),
-            colors,
+            theme: Colors::new(tokens::spec()),
+            colors: tokens.color_tokens(),
+            tokens,
         };
         let shell = ShellWindows::new("RELAY", wins, ShellHost::PLUGIN, dialog);
         // The size of the window is the scale.
@@ -241,8 +254,6 @@ impl Relay {
             p: Params::new(params.clone(), params.link.2.clone(), ctx),
             params,
             shared,
-            tokens,
-            colors,
             last: now,
             rails: [Ballistics::new(FLOOR); 4],
             last_bridge_meters: [0; 4],
@@ -308,10 +319,7 @@ fn sync_and_clean(slot: &Mutex<String>, buf: &mut String, seen: &mut String) {
 }
 
 fn build(ui: &mut Ui, v: &mut Relay) -> El {
-    let t = v.tokens.clone();
-    let t = &t;
-    ui.set_color_tokens(&v.colors);
-    use_studio_fonts(ui);
+    let t = &v.shell.pages().look(ui);
     let shared = Arc::clone(&v.shared);
 
     sync_and_clean(&shared.room, &mut v.room, &mut v.synced_room);
@@ -897,7 +905,9 @@ fn build_editor(params: Arc<RelayParams>, prefs_path: Option<PathBuf>) -> Plugin
                 }
             })));
             *view_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
-            Relay::new_with_windows(Arc::clone(&params), Some(ctx), wins)
+            let relay = Relay::new_with_windows(Arc::clone(&params), Some(ctx), wins);
+            relay.shell.pages().theme = matari::colors("RELAY", "dark", tokens::spec());
+            relay
         },
     );
     let (ed, has_prefs) = match prefs_path {
@@ -1697,7 +1707,7 @@ mod tests {
                     *p.standard_ui.write().unwrap() = standard;
                     p.set_normalized(param.into(), f64::from(u8::from(toggled)));
                     let (mut view, mut ui) = (Relay::new(p, None), Ui::default());
-                    let (id, t) = (view.p.bind(param).hit_id(), &view.tokens);
+                    let (id, t) = (view.p.bind(param).hit_id(), &tokens::load());
                     let want = t.tone(t.chrome.focus_ring).to_srgb_rgba8();
                     let idle = render_pm(&mut ui, &mut view, SIZE, scale);
                     let r = ui.rect(id).unwrap();
