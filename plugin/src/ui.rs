@@ -16,9 +16,7 @@ use moose_morf::{
     Backdrop, EditorWindows, Params, Placement, PluginEditor, PopupWindowHost, PopupWindowSpec,
     supports_native_popups,
 };
-use morf::prelude::{
-    Align, El, HostBounds, Justify, Key, Len, Mods, ResizePolicy, Size, Ui, row, spacer,
-};
+use morf::prelude::{Align, El, HostBounds, Justify, Key, Len, Mods, Size, Ui, row, spacer};
 use morf::theme::ColorTokens;
 use morf_kit::{
     Bind, Face, Ranged, Tokens, Tone, Type, activated, container, dot, flip, ink_text, label,
@@ -46,7 +44,8 @@ use crate::{P, RelayParams};
 
 pub(crate) const HOST_BOUNDS: HostBounds = HostBounds::new(DESIGN_SIZE, MIN_SIZE)
     .with_max(MAX_SIZE)
-    .with_policy(ResizePolicy::Proportional);
+    .with_aspect_ratio(DESIGN_SIZE.0, DESIGN_SIZE.1)
+    .with_fit_scale(4.0);
 
 const FLOOR: f32 = -60.0;
 const GAIN: (f32, f32) = (-24.0, 12.0);
@@ -1763,12 +1762,7 @@ mod tests {
         let eb = build_editor(Arc::clone(&p), Some(prefs.clone()));
         assert_eq!(
             (eb.size(), eb.aspect_ratio(), eb.min_size(), eb.max_size()),
-            (
-                SIZE,
-                HOST_BOUNDS.effective_aspect_ratio(),
-                MIN_SIZE,
-                MAX_SIZE
-            )
+            (SIZE, HOST_BOUNDS.aspect_ratio, MIN_SIZE, MAX_SIZE)
         );
         *p.editor_size.write().unwrap() = "880x312".into();
         assert_eq!(build_editor(Arc::clone(&p), Some(prefs)).size(), (880, 312));
@@ -1892,16 +1886,33 @@ mod tests {
         }
     }
 
+    /// Notes that wrap and overflow at every window size, whatever the shipped changelog says.
+    fn long_notes() -> String {
+        let note =
+            "- improvement: A note that is long enough to wrap onto a second line. ".repeat(4);
+        format!(
+            "# Changelog\n\n## 1.0.0\n\n{}",
+            format!("{note}\n").repeat(12)
+        )
+    }
+
+    fn relay_with_long_notes(p: Arc<RelayParams>) -> Relay {
+        let view = Relay::new(p, None);
+        view.popup_state.borrow_mut().changelog_override = Some(long_notes());
+        view
+    }
+
     #[test]
     fn about_changelog_wraps_and_scroll_clamps_without_dropping_notes() {
         const SHORT: &str = "# Changelog\n\n## 0.6.3\n\n- Short fix.\n- Short tweak.\n";
-        for md in [None, Some(SHORT)] {
+        let long = long_notes();
+        for md in [long.as_str(), SHORT] {
             for standard in [false, true] {
                 for size in [MIN_SIZE, SIZE] {
                     let p = params();
                     *p.standard_ui.write().unwrap() = standard;
                     let view = Relay::new(p, None);
-                    view.popup_state.borrow_mut().changelog_override = md.map(str::to_owned);
+                    view.popup_state.borrow_mut().changelog_override = Some(md.to_owned());
                     let mut h = Harness::new(view, size);
                     h.click("shell::brand");
                     h.frame(Input::default());
@@ -1917,8 +1928,8 @@ mod tests {
                         assert!(r.x >= notes.x - 0.5 && r.x + r.w <= notes.x + notes.w + 0.5);
                     }
                     let max_scroll = ((n_last.y + n_last.h) - n0.y - notes.h).max(0.0);
-                    if md.is_none() {
-                        assert!(n0.h > 20.0 && (size != MIN_SIZE || max_scroll > 0.0));
+                    if md == long {
+                        assert!(n0.h > 20.0 && max_scroll > 0.0);
                     } else {
                         assert_eq!(max_scroll, 0.0);
                     }
@@ -2018,7 +2029,7 @@ mod tests {
             w,
             h,
             ui: Ui::default(),
-            view: Relay::new(params(), None),
+            view: relay_with_long_notes(params()),
             ret: SoftwareRenderer::new(w, h),
             rpm: Pixmap::new(w, h),
             fpm: Pixmap::new(w, h),
@@ -2085,7 +2096,7 @@ mod tests {
             SIZE.1,
             1.0,
             "RELAY-t",
-            Relay::new(seeded(), None),
+            relay_with_long_notes(seeded()),
         )
         .unwrap();
         let mut ef = MorfEditor::open(
@@ -2094,7 +2105,7 @@ mod tests {
             SIZE.1,
             1.0,
             "RELAY-f",
-            Relay::new(seeded(), None),
+            relay_with_long_notes(seeded()),
         )
         .unwrap();
         if et.gpu_backend() == moose_morf::GpuActiveBackend::Vulkan {
