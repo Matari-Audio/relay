@@ -7,7 +7,10 @@ it("requires explicit TURN opt-in even with secrets, extra servers and cached cr
     TURN_KEY_TOKEN: "test-token",
     EXTRA_ICE: JSON.stringify([{ urls: "turn:extra.test:3478" }]),
   } as Env;
-  const stun = [{ urls: "stun:stun.cloudflare.com:3478" }];
+  const stun = [
+    { urls: "stun:stun.cloudflare.com:3478" },
+    { urls: "stun:stun.l.google.com:19302" },
+  ];
   const mint = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({
     iceServers: [{ urls: "turn:cloudflare.test:3478" }],
   })));

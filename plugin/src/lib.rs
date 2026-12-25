@@ -340,6 +340,7 @@ impl Plugin for Relay {
             ramp(r, state.gain[0], gain[0]);
             if let Ok(chunk) = state.tx.write_chunk_uninit(n * 2) {
                 chunk.fill_from_iter(l.iter().zip(r.iter()).flat_map(|(a, b)| [*a, *b]));
+                state.shared.wake_link();
             }
         }
         let shared = &state.shared;
@@ -351,7 +352,9 @@ impl Plugin for Relay {
         if role != Role::Off {
             l.fill(0.0);
             r.fill(0.0);
-            state.playout.render(l, r);
+            state
+                .playout
+                .render_with_mode(l, r, shared.hosting.load(Relaxed));
             shared.latency.store(state.playout.target() as u32, Relaxed);
             add(buffer, l, r, outs);
         }

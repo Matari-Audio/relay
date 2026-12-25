@@ -44,7 +44,13 @@ const AUTH = "0123456789abcdef";
 it("only sends relay credentials after the host accepts a browser", async () => {
   const r = room();
   const browser = await open(`/${r}/peer`);
-  const stun = { t: "ice", servers: [{ urls: "stun:stun.cloudflare.com:3478" }] };
+  const stun = {
+    t: "ice",
+    servers: [
+      { urls: "stun:stun.cloudflare.com:3478" },
+      { urls: "stun:stun.l.google.com:19302" },
+    ],
+  };
   expect(await browser.next()).toEqual(stun);
   expect(await browser.next()).toEqual({ t: "error", code: "no-host" });
   const h = await open(`/${r}/host?key=${KEY}`);
@@ -117,7 +123,11 @@ it("routes offer to the peer and answer back to the host", async () => {
   h.send({ t: "offer", to: id2, sdp: "v=0 offer", trickle: true });
   expect(await p2.next()).toEqual({
     t: "offer", sdp: "v=0 offer", trickle: true,
-    servers: [{ urls: "stun:stun.cloudflare.com:3478" }, { urls: "turn:relay.test:3478" }],
+    servers: [
+      { urls: "stun:stun.cloudflare.com:3478" },
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "turn:relay.test:3478" },
+    ],
   });
   p2.send({ t: "answer", sdp: "v=0 answer" });
   expect(await h.next()).toEqual({ t: "answer", id: id2, sdp: "v=0 answer" });

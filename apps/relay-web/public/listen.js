@@ -1,4 +1,4 @@
-// RELAY listen page. Signaling per docs/protocol.md; audio is P2P WebRTC.
+// RELAY listen page. Signaling per docs/protocol.md; audio is strictly P2P WebRTC ($0 media cost).
 import { auth, slug } from "/tag.js";
 
 const $ = (id) => document.getElementById(id);
@@ -20,6 +20,8 @@ window.onpopstate = () => location.reload();
 
 let ws, pc, ctx, servers = [], tries = 0, retry, deadline, on = false;
 let timing, peerGeneration = 0, offerRequest = 0;
+let studioMode = false;
+try { studioMode = localStorage.studioMode === "1"; } catch {}
 const elapsed = (at) => at == null || !timing ? null : Math.round(at - timing.start);
 out.onplaying = () => { if (timing && pc?.connectionState === "connected") timing.audio ??= performance.now(); };
 
@@ -34,6 +36,7 @@ window.relayDiagnostics = async () => {
   const ms = (seconds) => seconds == null ? null : Math.round(seconds * 1000);
   return {
     state: conn?.connectionState ?? "idle",
+    studioMode,
     setupMs: timing ? Object.fromEntries(["socket", "offer", "answer", "ice", "connected", "audio"]
       .map((phase) => [phase, elapsed(timing[phase])])) : null,
     rttMs: ms(pair?.currentRoundTripTime),
@@ -50,6 +53,37 @@ window.relayDiagnostics = async () => {
 // plugin can hear browsers (older RELAYs offer a send-only track).
 let mic, micLevel, canTalk = true, micRequest = 0, demoMic = false;
 
+// ---- Studio / Voice mode --------------------------------------------------
+function jitterTargetMs() {
+  return studioMode ? 15 : 30;
+}
+
+function applyReceiverJitter(receiver) {
+  const ms = jitterTargetMs();
+  if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = ms / 1000;
+  if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = ms;
+}
+
+function renderStudioToggle() {
+  const btn = $("studio"), state = $("studio-state");
+  if (!btn) return;
+  btn.setAttribute("aria-pressed", String(studioMode));
+  if (state) state.textContent = studioMode ? "Studio" : "Voice";
+}
+
+if ($("studio")) {
+  $("studio").onclick = () => {
+    studioMode = !studioMode;
+    try { localStorage.studioMode = studioMode ? "1" : "0"; } catch {}
+    renderStudioToggle();
+    for (const r of pc?.getReceivers?.() ?? []) applyReceiverJitter(r);
+    applyMicBitrate(pc?.getTransceivers?.()[0]?.sender);
+    if (mic) openMic($("device").value || undefined).catch(() => {});
+    updateAudioRouting();
+  };
+  renderStudioToggle();
+}
+
 // ---- Your mix -------------------------------------------------------------
 // Every fader and meter shares one dB scale; the bottom stop is off.
 const DB_MIN = -60, DB_MAX = 12;
@@ -59,8 +93,10 @@ const fmt = (db) => (db <= DB_MIN ? "−∞" : `${db > 0 ? "+" : ""}${db.toFixed
 const toDb = (peak) => 20 * Math.log10(peak || 1e-9);
 
 // Audio: each track → analyser (pre-fader) and its gain → bus → master → speakers.
-// tracks: "room" (m-line 0, the host's mix) or a slot number (one person each).
-let bus, master, masterLevel;
+// In 1:1 desktop Voice/Speakers mode with a single track, unmute the native <audio>
+// element and disconnect Web Audio output so Chromium's AEC3 cancels speaker echo
+// cleanly and avoids Web Audio render-quantum latency.
+let bus, master, masterLevel, directOutput = false;
 const tracks = new Map();
 // What the host told us: slot → peer id. Unset = old host, play m-line 0 as "Room".
 let slotPeer;
@@ -71,6 +107,8 @@ let prefs = {};
 const loadPrefs = () => { try { prefs = JSON.parse(localStorage[`mix:${room}`] ?? "{}"); } catch { prefs = {}; } };
 const savePrefs = () => { try { localStorage[`mix:${room}`] = JSON.stringify(prefs); } catch {} };
 loadPrefs();
+
+const isIOS = () => typeof navigator !== "undefined" && /iPad|iPhone|iPod/.test(navigator.userAgent ?? "");
 
 function graph() {
   if (bus) return;
@@ -129,8 +167,6 @@ $("mute-all").onclick = () => {
   mixGains();
 };
 
-// Shape says what a source is: the host's DAW is the house the session lives in, plugins are
-// nine-lobed like a knob, listeners are four-leaf, the host mix is a burst. Muted is a plain circle.
 const SHAPES = { host: "pentagon", plugin: "cookie-9", web: "clover-4", room: "soft-burst" };
 const shape = (kind) => `var(--m3-${SHAPES[kind] ?? "circle"})`;
 
@@ -202,6 +238,33 @@ function render() {
   mixGains();
 }
 
+function updateAudioRouting() {
+  // Direct native <audio> output preserves Chromium AEC3 echo cancellation on
+  // 1:1 desktop speakerphone calls when a single track is active at <= 0 dB gain.
+  let canDirect = tracks.size === 1 && !studioMode && !isIOS() && +vol.value <= 0;
+  if (canDirect) {
+    const [onlyKey] = tracks.keys();
+    const s = strips.get(onlyKey);
+    const trackGain = s?.off ? 0 : lin(s?.pref.db ?? 0);
+    if (trackGain > 1) canDirect = false;
+  }
+  directOutput = canDirect;
+  const masterGain = muteAll ? 0 : lin(+vol.value);
+  for (const [key, t] of tracks) {
+    const s = strips.get(key);
+    const trackGain = s?.off ? 0 : lin(s?.pref.db ?? 0);
+    if (directOutput) {
+      t.audio.muted = false;
+      t.audio.volume = Math.max(0, Math.min(1, trackGain * masterGain));
+    } else {
+      t.audio.muted = true;
+    }
+  }
+  if (master) {
+    master.gain.setTargetAtTime(directOutput || muteAll ? 0 : lin(+vol.value), ctx.currentTime, 0.02);
+  }
+}
+
 // Solo is local: while anything is soloed, everything else is silent for you.
 function mixGains() {
   const all = [...strips.values()], soloing = all.some((s) => s.pref.solo);
@@ -212,12 +275,11 @@ function mixGains() {
     s.el.querySelector(".solo").setAttribute("aria-pressed", String(s.pref.solo));
     tracks.get(key)?.gain.gain.setTargetAtTime(s.off ? 0 : lin(s.pref.db), ctx.currentTime, 0.02);
   }
-  master?.gain.setTargetAtTime(muteAll ? 0 : lin(+vol.value), ctx.currentTime, 0.02);
+  updateAudioRouting();
 }
 
-// Play through Web Audio so faders work everywhere (iOS ignores <audio>.volume).
-// Each remote stream keeps a muted element: Chrome only feeds a remote stream
-// to Web Audio while an element holds it.
+// Play through Web Audio for multi-track mixing / >0 dB boost / iOS, and through
+// native <audio> for 1:1 desktop Voice mode so Chrome AEC3 cancels speaker echo.
 function attach(key, stream) {
   graph();
   const old = tracks.get(key);
@@ -265,6 +327,7 @@ function setOn(v) {
   on = v;
   $("listen").setAttribute("aria-pressed", String(v));
   $("label").textContent = v ? "Stop" : "Listen";
+  if (v || demo) startMeterLoop(); else stopMeterLoop();
 }
 
 function closePeer() {
@@ -362,11 +425,21 @@ function connect() {
     if (!on || sock !== ws) return;
     clearTimeout(deadline);
     closePeer();
-    if (tries++ >= 3) return fail("Could not connect", "Check your connection and press Listen to retry.");
-    const wait = Math.min(30_000, 1000 * 2 ** (tries - 1)) * (0.5 + Math.random() / 2);
+    // Keep retrying with capped exponential backoff (1s -> 15s jittered) instead
+    // of permanently surrendering after 3 drops during long sessions.
+    tries++;
+    const wait = Math.min(15_000, 1000 * 2 ** Math.min(tries - 1, 4)) * (0.5 + Math.random() / 2);
     status("Reconnecting", "warn");
     retry = setTimeout(connect, wait);
   };
+}
+
+function applyMicBitrate(sender) {
+  const params = sender?.getParameters?.();
+  if (params?.encodings?.length) {
+    params.encodings[0].maxBitrate = studioMode ? 256_000 : 48_000;
+    sender.setParameters(params).catch(() => {});
+  }
 }
 
 async function answer(sdp, acceptedServers, trickle = false) {
@@ -378,7 +451,11 @@ async function answer(sdp, acceptedServers, trickle = false) {
     delete timing.audio;
   }
   const sock = ws;
-  const conn = (pc = new RTCPeerConnection({ iceServers: acceptedServers ?? servers }));
+  const conn = (pc = new RTCPeerConnection({
+    iceServers: acceptedServers ?? servers,
+    bundlePolicy: "max-bundle",
+    rtcpMuxPolicy: "require",
+  }));
   const send = (msg) => {
     if (conn === pc && sock === ws && sock?.readyState === WebSocket.OPEN) sock.send(JSON.stringify(msg));
   };
@@ -403,10 +480,7 @@ async function answer(sdp, acceptedServers, trickle = false) {
   };
   conn.ontrack = ({ track, streams, receiver }) => {
     if (conn !== pc || sock !== ws) return;
-    // Low-latency jitter floor (30 ms) avoids NetEQ thrashing on routine WiFi jitter.
-    // playoutDelayHint is in seconds; RTCRtpReceiver.jitterBufferTarget is in milliseconds.
-    if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0.03;
-    if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 30;
+    applyReceiverJitter(receiver);
     const stream = streams[0] ?? new MediaStream([track]);
     // relay-slot-<n>: one person (sources hosts); anything else: the host's mix.
     const slot = /^relay-slot-(\d+)$/.exec(stream.id ?? "")?.[1];
@@ -451,7 +525,7 @@ async function answer(sdp, acceptedServers, trickle = false) {
       conn.relayRetry = setTimeout(() => {
         if (!on || conn !== pc || conn.connectionState !== "disconnected") return;
         if (sock.readyState === WebSocket.OPEN) requestOffer(sock); else connect();
-      }, 3000);
+      }, 2000);
     }
   };
   await (conn.relayRemote = conn.setRemoteDescription({ type: "offer", sdp }));
@@ -480,28 +554,30 @@ async function answer(sdp, acceptedServers, trickle = false) {
   if (timing) timing.answer = performance.now();
   answerSent = true;
   for (const candidate of candidates) send(candidate);
-  // Voice needs far less than music: cap the mic at 32 kbps.
-  const sender = t?.sender, params = sender?.getParameters();
-  if (params?.encodings?.length) {
-    params.encodings[0].maxBitrate = 32_000;
-    sender.setParameters(params).catch(() => {});
-  }
+  applyMicBitrate(t?.sender);
 }
 
-// opus/48000/2 declares codec capability; Chromium still defaults its
-// receive pipeline to mono unless the local answer explicitly requests stereo.
+// opus/48000/2 declares codec capability; Chromium still defaults its receive
+// pipeline to mono unless the local answer explicitly requests stereo.
+// In Studio mode, also advertise sprop-stereo, 510 kbps cap, 10 ms ptime, and strip usedtx.
 function stereoAnswer(sdp) {
   const opus = [...sdp.matchAll(/^a=rtpmap:(\d+) opus\/48000\/2\r?$/gmi)].map((m) => m[1]);
   for (const pt of opus) {
     const line = new RegExp(`^a=fmtp:${pt} ([^\\r\\n]*)`, "m");
+    const extra = studioMode
+      ? ["stereo=1", "sprop-stereo=1", "maxaveragebitrate=510000", "minptime=10", "ptime=10"]
+      : ["stereo=1"];
     if (line.test(sdp)) {
       sdp = sdp.replace(line, (_, params) => {
-        const kept = params.split(";").map((p) => p.trim()).filter((p) => !/^stereo=/.test(p));
-        return `a=fmtp:${pt} ${[...kept, "stereo=1"].join(";")}`;
+        const drop = studioMode
+          ? /^(stereo|sprop-stereo|usedtx|ptime|minptime|maxaveragebitrate)=/
+          : /^stereo=/;
+        const kept = params.split(";").map((p) => p.trim()).filter((p) => p && !drop.test(p));
+        return `a=fmtp:${pt} ${[...kept, ...extra].join(";")}`;
       });
     } else {
       sdp = sdp.replace(new RegExp(`(^a=rtpmap:${pt} [^\\r\\n]*)(\\r?\\n|$)`, "m"),
-        `$1\r\na=fmtp:${pt} stereo=1$2`);
+        `$1\r\na=fmtp:${pt} ${extra.join(";")}$2`);
     }
   }
   return sdp;
@@ -515,8 +591,7 @@ async function candidate({ candidate, ufrag }) {
   await conn.addIceCandidate({ candidate, sdpMid: conn.getTransceivers()[0]?.mid ?? "0" }).catch(() => {});
 }
 
-// Meters: pre-fader peak per strip, so the level above a lowered fader shows
-// dimmed. Fast attack, ~0.5 s release; peak hold 1.5 s, then falls 20 dB/s.
+// ---- Meters (0 Hz when idle!) ---------------------------------------------
 const buf = new Float32Array(1024);
 function peakOf(analyser) {
   if (!analyser) return 0;
@@ -544,9 +619,11 @@ function meter(lane, peak, now, dt) {
   lane.ch.style.setProperty("--hold", frac(lane.hold).toFixed(3));
   return lv;
 }
-let masterLanes, last = 0, rot = 0;
+let masterLanes, last = 0, rot = 0, rafId = 0;
 function draw(now) {
-  requestAnimationFrame(draw);
+  rafId = 0;
+  if (!on && !demo) return;
+  rafId = requestAnimationFrame(draw);
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
   const sum = [0, 0];
@@ -559,7 +636,6 @@ function draw(now) {
     }));
     const av = s.el.querySelector(".av");
     av.style.setProperty("--lv", s.off ? 0 : lv.toFixed(3));
-    // A burst of sound turns the avatar's shape an eighth.
     if (!s.off && lv > 0.8 && now - s.turned > 700) {
       s.turned = now;
       av.style.setProperty("--turn", ++s.turn);
@@ -577,7 +653,13 @@ function draw(now) {
     $("mic").style.setProperty("--lvl", level.toFixed(3));
   }
 }
-requestAnimationFrame(draw);
+function startMeterLoop() {
+  if (!rafId && typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(draw);
+}
+function stopMeterLoop() {
+  if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+  rafId = 0;
+}
 
 function stop() {
   setOn(false);
@@ -658,8 +740,22 @@ async function openMic(deviceId) {
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: { deviceId: deviceId ? { exact: deviceId } : undefined, channelCount: 1,
-        echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: studioMode
+        ? {
+            deviceId: deviceId ? { exact: deviceId } : undefined,
+            channelCount: 2,
+            sampleRate: 48_000,
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          }
+        : {
+            deviceId: deviceId ? { exact: deviceId } : undefined,
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
     });
   } catch (error) {
     if (on && request === micRequest) throw error;
@@ -674,6 +770,7 @@ async function openMic(deviceId) {
   const track = stream.getAudioTracks()[0];
   const sender = pc?.getTransceivers()[0]?.sender;
   await sender?.replaceTrack(track).catch(() => {});
+  applyMicBitrate(sender);
   if (!on || request !== micRequest) {
     if (sender && sender === pc?.getTransceivers()[0]?.sender) {
       sender.replaceTrack(mic?.getAudioTracks()[0] ?? null).catch(() => {});
@@ -769,7 +866,7 @@ setInterval(() => {
 // Incoming bitrate (all tracks) and route: the host adapts bitrate to the slowest listener's line.
 let rxBytes = 0;
 setInterval(async () => {
-  if (demo) return;
+  if (demo || !on) return;
   const report = await pc?.getStats().catch(() => undefined);
   let bytes = 0, route = "";
   report?.forEach((r) => {

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- feat: **Studio audio mode in the web player** — Added a **Studio audio (headphones)** toggle for stereo 256 kbps raw mic capture and a 15 ms low-latency buffer, alongside direct `<audio>` playback in 1:1 Voice mode to preserve browser echo cancellation.
+- feat: **Lossless single-packet recovery & 5 ms plugin audio** — Added redundant audio packet recovery (RFC 2198) to eliminate dropouts from routine Wi-Fi packet loss, and cut plugin-to-plugin frame size to 5 ms for dramatically lower round-trip latency.
+- fix: **Lower return latency, true bitrate ceilings & pause stability** — Eliminated host return double-buffering and long-session clock-drift skips with smooth crossfaded recovery, fixed bitrate ceilings so 192 kbps and 510 kbps reach their full rated bandwidth in both directions, and stopped pauses from inflating latency.
+- fix: **Stronger direct peer-to-peer connectivity** — Enabled dual-sided automatic router port mapping on both host and joining plugins, dual free STUN discovery for browser rooms, and continuous background reconnection on network hiccups.
+- optimization: **Lower 44.1 kHz latency & lighter CPU usage** — Cut sample-rate conversion delay by ~3.5× with transparent high-frequency response, switched the network thread to event-driven wakeups, and stopped browser meter rendering while idle.
 - feat: Choose your own background and accent colors in Settings. The plugin remembers them.
 - improvement: Resizing the window is steady now. Text and controls stay sharp and no longer jump by a pixel while you drag the corner.
 - fix: The window opens faster on Windows, and a computer that has more than one graphics card now uses the one that can show the window.

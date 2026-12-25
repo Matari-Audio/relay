@@ -12,7 +12,8 @@ mod rtc;
 mod signal;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
 
 pub use net::Link;
 pub use playout::Playout;
@@ -185,6 +186,8 @@ pub struct Shared {
     pub peaks: Peaks,
     /// Set while an editor is open: wakes it. Never lock blocking on the audio thread.
     pub ui_wake: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Link thread handle for lock-free, allocation-free audio-thread wakeups.
+    link_thread: OnceLock<Thread>,
     stop: AtomicBool,
 }
 
@@ -250,6 +253,19 @@ impl Shared {
 
     pub fn text(field: &Mutex<String>) -> String {
         field.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn set_link_thread(&self, thread: Thread) {
+        let _ = self.link_thread.set(thread);
+    }
+
+    /// Wake the network thread immediately when new audio arrives.
+    /// Allocation-free and non-blocking (safe on the audio thread; `Thread::unpark`
+    /// may invoke `futex_wake` on Linux when the link thread is parked).
+    pub fn wake_link(&self) {
+        if let Some(t) = self.link_thread.get() {
+            t.unpark();
+        }
     }
 }
 

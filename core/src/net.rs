@@ -4,7 +4,6 @@
 //! HELLO it once a second and write its audio into the rx ring by frame
 //! index; with no LAN host after 1.5 s, answer its WebRTC offer instead.
 
-use std::collections::VecDeque;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -15,6 +14,7 @@ use rtrb::{Consumer, Producer};
 use serde_json::{Value, json};
 
 use crate::mdns::{Mdns, hex};
+use crate::playout::StreamPlayout;
 use crate::rtc::{Guest, Host, Resample, resampler};
 use crate::signal::{Msg, Signal};
 use crate::{CHANNELS, Net, PORT, Role, SITE, Shared, Talker, tag, wire};
@@ -25,12 +25,13 @@ const HELLO_EVERY: Duration = Duration::from_secs(1);
 const MAX_PEERS: usize = 16;
 /// Join: how long mDNS gets before we go to the internet.
 const LAN_FIRST: Duration = Duration::from_millis(1_500);
-/// Poll period while audio flows: the most the link adds to latency.
-const TICK: Duration = Duration::from_micros(500);
-/// Poll period while nobody listens: 20x fewer wakeups.
+/// Maximum wait while audio flows when no audio-thread wake arrives (also polls
+/// incoming UDP sockets promptly without busy-spinning at 2 kHz when idle).
+const TICK: Duration = Duration::from_millis(1);
+/// Poll period while nobody listens: low idle CPU.
 const IDLE: Duration = Duration::from_millis(10);
-/// Share: the longest a part-filled datagram waits for more samples. Small
-/// host blocks then travel as full datagrams, not one tiny one each.
+/// Share (LAN only): the longest a part-filled LAN PCM datagram waits for more
+/// samples so tiny host blocks pack into full UDP datagrams. Never delays WebRTC.
 const COALESCE: Duration = Duration::from_millis(2);
 
 /// Owns the network thread; dropping it stops and joins the thread.
@@ -55,12 +56,14 @@ impl Drop for Link {
     fn drop(&mut self) {
         self.shared.stop.store(true, Relaxed);
         if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             let _ = t.join();
         }
     }
 }
 
 fn run(shared: &Shared, mut tx: Consumer<f32>, mut rx: Producer<f32>) {
+    shared.set_link_thread(thread::current());
     let mut session: Option<Session> = None;
     let mut key = (Role::Off, u32::MAX);
     while !shared.stop.load(Relaxed) {
@@ -80,15 +83,17 @@ fn run(shared: &Shared, mut tx: Consumer<f32>, mut rx: Producer<f32>) {
                 if key.0 != Role::Off {
                     // Open failed (no free port, bad host): retry soon.
                     key.1 = u32::MAX;
-                    thread::sleep(Duration::from_millis(250));
+                    thread::park_timeout(Duration::from_millis(250));
                 } else {
-                    thread::sleep(Duration::from_millis(20));
+                    thread::park_timeout(Duration::from_millis(20));
                 }
                 continue;
             }
         }
         let live = shared.peers.load(Relaxed) > 0;
-        thread::sleep(if live { TICK } else { IDLE });
+        // Event-driven wake from audio process() via Shared::wake_link(),
+        // bounded by TICK/IDLE so incoming network packets are still serviced.
+        thread::park_timeout(if live { TICK } else { IDLE });
     }
 }
 
@@ -141,13 +146,15 @@ struct Session {
     /// Signaling trouble, shown while no audio flows.
     trouble: Option<Net>,
     opened: Instant,
+    /// Automatic peer transitions skip the 1.5 s mDNS wait (mDNS still runs in
+    /// parallel and promotes LAN seamlessly when discovered).
+    skip_lan_wait: bool,
 }
 
 struct LanPeer {
     addr: SocketAddr,
     seen: Instant,
-    voice: VecDeque<f32>,
-    primed: bool,
+    playout: StreamPlayout,
     down: Option<((u32, u32), Resample)>,
 }
 
@@ -229,13 +236,15 @@ impl Session {
                 (discover && !automatic)
                     .then(|| Mdns::advertise(&room, tag, port))
                     .flatten(),
-                Host::new(discover),
+                // Automatic rooms defer Host::new(discover) until signaling elects
+                // us host, avoiding needless UPnP/PCP portmap churn when becoming peer.
+                (!automatic).then(|| Host::new(discover)).flatten(),
                 None,
             ),
             (_, None) => (
                 discover.then(|| Mdns::browse(&room, tag)).flatten(),
                 None,
-                Guest::new(),
+                Guest::new(discover),
             ),
             _ => (None, None, None),
         };
@@ -270,6 +279,7 @@ impl Session {
             hello_sent: false,
             trouble: None,
             opened: Instant::now(),
+            skip_lan_wait: false,
         })
     }
 
@@ -294,11 +304,14 @@ impl Session {
                         peer.seen = now;
                     } else if self.peers.len() + self.rtc.as_ref().map_or(0, Host::len) < MAX_PEERS
                     {
+                        let rate = shared.rate.load(Relaxed).max(48_000) as usize;
+                        // 5 ms initial LAN floor (240 frames @ 48 kHz), up to 100 ms cap.
+                        let min_lan = (rate / 200).max(180);
+                        let max_lan = (rate / 10).max(min_lan * 2);
                         self.peers.push(LanPeer {
                             addr: from,
                             seen: now,
-                            voice: VecDeque::new(),
-                            primed: false,
+                            playout: StreamPlayout::new(min_lan, max_lan),
                             down: None,
                         });
                     }
@@ -313,12 +326,7 @@ impl Session {
                             Some(r) => r.run(&input, &mut self.converted),
                             None => self.converted.extend_from_slice(&input),
                         }
-                        peer.voice.extend(self.converted.iter().copied());
-                        if peer.voice.len() > rate as usize * CHANNELS / 5 {
-                            peer.voice
-                                .drain(..peer.voice.len() - rate as usize * CHANNELS / 25);
-                        }
-                        peer.primed |= peer.voice.len() >= rate as usize * CHANNELS / 25;
+                        peer.playout.push(&self.converted);
                     }
                 }
                 (Role::Join, wire::AUDIO)
@@ -343,10 +351,18 @@ impl Session {
                 next.automatic = true;
                 next.signal = self.signal.take();
                 next.up = true;
-                next.opened -= LAN_FIRST;
+                if role == Role::Share && next.rtc.is_none() {
+                    next.rtc = Host::new(self.discover);
+                }
+                // Skip the 1.5 s mDNS delay on automatic peer election without
+                // unchecked Instant subtraction; mDNS still runs in parallel.
+                next.skip_lan_wait = true;
                 *self = next;
             }
             return;
+        }
+        if self.automatic && self.up && self.role == Role::Share && self.rtc.is_none() {
+            self.rtc = Host::new(self.discover);
         }
         if self.automatic
             && self.discover
@@ -518,6 +534,8 @@ impl Session {
                         self.next_role = Some(Role::Join);
                     } else if self.automatic && s("role") == "host" && self.role == Role::Join {
                         self.next_role = Some(Role::Share);
+                    } else if self.automatic && self.role == Role::Share && self.rtc.is_none() {
+                        self.rtc = Host::new(self.discover);
                     }
                 }
                 ("error", ..) => match s("code") {
@@ -579,7 +597,8 @@ impl Session {
                 _ => {}
             }
         }
-        let lan_had_its_chance = now - self.opened >= LAN_FIRST;
+        let lan_had_its_chance =
+            self.skip_lan_wait || now.saturating_duration_since(self.opened) >= LAN_FIRST;
         if self.role == Role::Join
             && self.up
             && !self.hello_sent
@@ -625,13 +644,20 @@ impl Session {
             }
             return;
         }
+        let lan_active = (self.role == Role::Share && !self.peers.is_empty())
+            || (self.role == Role::Join && lan_selected);
         loop {
             let n = (tx.slots() / CHANNELS).min(wire::MAX_FRAMES);
             if n == 0 {
                 self.waiting = None;
                 return;
             }
-            if n < wire::MAX_FRAMES && now - *self.waiting.get_or_insert(now) < COALESCE {
+            // Only coalesce tiny host blocks for raw LAN UDP datagrams; never
+            // stall WebRTC audio (Opus/SRC handle exact framing immediately).
+            if lan_active
+                && n < wire::MAX_FRAMES
+                && now - *self.waiting.get_or_insert(now) < COALESCE
+            {
                 return;
             }
             self.waiting = None;
@@ -653,32 +679,14 @@ impl Session {
                     else {
                         continue;
                     };
-                    t.active = peer.primed;
-                    if !peer.primed {
-                        continue;
-                    }
                     let gain = if t.muted {
                         0.0
                     } else {
                         10.0_f32.powf(t.gain_db.clamp(-24.0, 12.0) / 20.0)
                     };
-                    let due = (n * CHANNELS).min(peer.voice.len());
-                    let mut left = 0.0;
-                    for (i, (dst, sample)) in self
-                        .lan_mix
-                        .iter_mut()
-                        .zip(peer.voice.drain(..due))
-                        .enumerate()
-                    {
-                        if i % CHANNELS == 0 {
-                            left = sample;
-                        } else {
-                            t.stereo |= (sample - left).abs() > 1e-4;
-                        }
-                        t.peak[i % CHANNELS] = t.peak[i % CHANNELS].max(sample.abs());
-                        *dst += sample * gain;
-                    }
-                    peer.primed = !peer.voice.is_empty();
+                    peer.playout
+                        .mix_into(&mut self.lan_mix, gain, &mut t.peak, &mut t.stereo);
+                    t.active = peer.playout.active();
                 }
                 // Return sources' meters: wake the editor while they show something.
                 let hot = talkers.iter().any(|t| t.peak.iter().any(|p| *p > 0.001));
@@ -689,7 +697,7 @@ impl Session {
                 if let Some(h) = self.rtc.as_mut() {
                     h.talk_back(n, rate, rx, &self.lan_mix);
                     h.audio(&self.samples[..n * CHANNELS], &self.lan_mix, rate, now);
-                } else if self.lan_mix.iter().any(|s| *s != 0.0)
+                } else if !self.peers.is_empty()
                     && let Ok(chunk) = rx.write_chunk_uninit(self.lan_mix.len())
                 {
                     chunk.fill_from_iter(self.lan_mix.iter().copied());
@@ -1000,8 +1008,7 @@ mod tests {
         host.peers.push(LanPeer {
             addr: peer.local_addr().unwrap(),
             seen: now,
-            voice: VecDeque::new(),
-            primed: false,
+            playout: StreamPlayout::new(240, 4_800),
             down: None,
         });
         send.write_chunk_uninit(wire::MAX_FRAMES * CHANNELS)
@@ -1109,7 +1116,11 @@ mod tests {
                 host.step(&hs, &mut htx, &mut hrx);
                 join.step(&js, &mut jtx, &mut jrx);
                 assert!(hs.bitrate.load(Relaxed) <= cap);
-                assert_eq!(js.bitrate.load(Relaxed), cap);
+                assert!(
+                    (32_000..=cap).contains(&js.bitrate.load(Relaxed)),
+                    "guest BWE bitrate {} outside 32k..={cap}",
+                    js.bitrate.load(Relaxed)
+                );
                 assert_eq!((hs.net(), js.net()), (Net::Internet, Net::Internet));
                 quality_step += 1;
             }

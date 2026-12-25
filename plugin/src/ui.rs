@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use moose_core::editor::{Editor, PluginContext};
 use moose_morf::kit::{append_plugin_utm, open_url, sync_diagnostics_setting};
-use moose_morf::{EditorWindows, Params, PluginEditor};
+use moose_morf::{EditorWindows, Params, PluginEditor, WakeSlot};
 use morf::prelude::{Align, El, HostBounds, Justify, Ui, row, spacer};
 use morf::theme::ColorTokens;
 use morf_kit::{
@@ -891,25 +891,17 @@ pub fn editor(params: Arc<RelayParams>) -> Box<dyn Editor> {
 fn build_editor(params: Arc<RelayParams>, prefs_path: Option<PathBuf>) -> PluginEditor {
     let (project_size, save_params) = (params.saved_editor_size_override(), Arc::clone(&params));
     let (shared, bridge) = (Arc::clone(&params.link.0), params.link.2.clone());
-    let wake_slot: Arc<Mutex<Option<moose_morf::WakeHandle>>> = Arc::default();
-    let ctx_slot: Arc<Mutex<Option<PluginContext>>> = Arc::default();
-    let (view_wake, view_ctx) = (Arc::clone(&wake_slot), Arc::clone(&ctx_slot));
+    let wake = WakeSlot::new();
     let ed = PluginEditor::from_bounds_with_windows(
         "RELAY",
         HOST_BOUNDS,
         move |ctx: PluginContext, wins: EditorWindows| {
-            let slot = Arc::clone(&view_wake);
-            ctx.set_editor_waker(Some(Arc::new(move || {
-                if let Some(w) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    w.wake();
-                }
-            })));
-            *view_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
             let relay = Relay::new_with_windows(Arc::clone(&params), Some(ctx), wins);
             relay.shell.pages().theme = matari::colors("RELAY", "dark", tokens::spec());
             relay
         },
-    );
+    )
+    .with_wake_slot(wake);
     let (ed, has_prefs) = match prefs_path {
         Some(p) => (
             ed.with_persisted_size_at(p.clone()),
@@ -928,15 +920,9 @@ fn build_editor(params: Arc<RelayParams>, prefs_path: Option<PathBuf>) -> Plugin
                 .unwrap_or_else(|e| e.into_inner()) = format!("{w}x{h}")
         })
         .on_wake(move |wake| {
-            *wake_slot.lock().unwrap_or_else(|e| e.into_inner()) = wake.clone();
             match &wake {
                 Some(w) => bridge.attach_wake(w.clone()),
-                None => {
-                    bridge.cancel_active_edits();
-                    if let Some(ctx) = ctx_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        ctx.set_editor_waker(None);
-                    }
-                }
+                None => bridge.cancel_active_edits(),
             }
             *shared.ui_wake.lock().unwrap_or_else(|e| e.into_inner()) =
                 wake.map(|w| Box::new(move || w.wake()) as Box<dyn Fn() + Send + Sync>);
