@@ -55,21 +55,57 @@ impl Quality {
 
 #[derive(Params)]
 pub struct RelayParams {
-    #[param(name = "Mode", default = 1)]
+    #[param(
+        name = "Mode",
+        default = 1,
+        desc = "Connects this track to the room or leaves it off"
+    )]
     pub mode: EnumParam<Mode>,
     /// Level of this plugin's output: what you hear.
-    #[param(name = "Output", range = "linear(-24, 12)", unit = "dB", default = 0.0)]
+    #[param(
+        name = "Output",
+        range = "linear(-24, 12)",
+        unit = "dB",
+        default = 0.0,
+        desc = "Output level trim for what you hear from this track",
+        detents = [-12.0, -6.0, 0.0, 6.0],
+        snap = "db"
+    )]
     pub output: FloatParam,
     /// Level of the room's audio: what is shared (Share) or played (Join).
-    #[param(name = "Input", range = "linear(-24, 12)", unit = "dB", default = 0.0)]
+    #[param(
+        name = "Input",
+        range = "linear(-24, 12)",
+        unit = "dB",
+        default = 0.0,
+        desc = "Level of the audio sent to or received from the room",
+        detents = [-12.0, -6.0, 0.0, 6.0],
+        snap = "db"
+    )]
     pub input: FloatParam,
-    #[param(name = "Internet quality", default = 1)]
+    #[param(
+        name = "Internet quality",
+        default = 1,
+        desc = "Maximum Opus bitrate for internet streaming; adapts down to the slowest listener"
+    )]
     pub quality: EnumParam<Quality>,
-    #[param(name = "Mute input", default = false)]
+    #[param(
+        name = "Mute input",
+        default = false,
+        desc = "Mutes audio sent to the room without affecting local monitoring"
+    )]
     pub mute_input: BoolParam,
-    #[param(name = "Mute output", default = false)]
+    #[param(
+        name = "Mute output",
+        default = false,
+        desc = "Mutes this plugin's local audio output"
+    )]
     pub mute_output: BoolParam,
-    #[param(name = "Local passthrough", default = true)]
+    #[param(
+        name = "Local passthrough",
+        default = true,
+        desc = "Passes dry local track audio through alongside incoming room audio"
+    )]
     pub passthrough: BoolParam,
     /// False: Matari's pixel style. True: the smooth Standard style.
     #[persist = "standard_ui"]
@@ -499,6 +535,42 @@ mod state {
         let before = texts(&p);
         assert!(restore_plugin(&mut p, &[]).is_err());
         assert_eq!(texts(&p), before);
+    }
+
+    #[test]
+    fn param_hints_cover_all_params_with_interior_detents() {
+        let params = RelayParams::default();
+        let infos = params.param_infos();
+        assert_eq!(infos.len(), 7);
+        for info in infos {
+            let hints = params.param_hints(info.id);
+            assert!(
+                !hints.description.is_empty(),
+                "param {} must declare a description",
+                info.name
+            );
+            if info.range.step_count().is_none() {
+                assert!(
+                    !hints.detents.is_empty(),
+                    "continuous param {} must declare detents",
+                    info.name
+                );
+                let (min, max) = (info.range.denormalize(0.0), info.range.denormalize(1.0));
+                for &d in hints.detents {
+                    assert!(
+                        d > min && d < max,
+                        "detent {d} on {} must be strictly inside ({min}, {max})",
+                        info.name
+                    );
+                }
+                assert_eq!(
+                    hints.snap,
+                    moose_params::ParamSnap::Db,
+                    "gain param {} must use db snap",
+                    info.name
+                );
+            }
+        }
     }
 }
 

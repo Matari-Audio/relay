@@ -11,13 +11,17 @@ use std::time::Instant;
 use moose_core::editor::{Editor, PluginContext};
 use moose_morf::kit::{append_plugin_utm, open_url, sync_diagnostics_setting};
 use moose_morf::{EditorWindows, Params, PluginEditor, WakeSlot};
-use morf::prelude::{Align, El, HostBounds, Justify, Ui, row, spacer};
+use morf::geometry::Point;
+use morf::prelude::{Align, El, HostBounds, Id, Justify, Key, Mods, Ui, row, spacer, stack};
 use morf::theme::ColorTokens;
 use morf_kit::{
-    Bind, Face, Ranged, Tokens, Tone, Type, activated, container, dot, flip, ink_text, label,
-    vertical_label,
+    Bind, Face, Ranged, Tokens, Tone, Type, activated, commit, container, dot, flip, ink_text,
+    label, vertical_label,
 };
-use morf_kit_controls::{FaderStyle, Variant, button, choice, fader, s2_glyph, stepped};
+use morf_kit_controls::{
+    FaderStyle, ParamHintFlags, ParamMenuAction, ParamMenuCaps, ParamMeta, Variant, button, choice,
+    fader, info_strip, param_menu, param_menu_trigger, report_hover, s2_glyph, stepped,
+};
 use morf_kit_data::studio_fonts::use_studio_fonts;
 use morf_kit_data::{Ballistics, S2Icon, db_scale, meter, peak_readout, stereo, stereo_w};
 use morf_kit_entry::{Commit, field, text_field};
@@ -47,6 +51,10 @@ const GAIN: (f32, f32) = (-24.0, 12.0);
 const FIELD_MAX_CHARS: usize = 64;
 const MARKS: [i32; 4] = [0, -12, -24, -48];
 const UNITY: f64 = -GAIN.0 as f64 / (GAIN.1 - GAIN.0) as f64;
+const PARAM_MENU: &str = "relay::param_menu";
+const PARAM_MENU_POPUP: &str = "relay::param_menu:menu";
+const INFO_STRIP: &str = "relay::info_strip";
+const IDLE_STATUS: &str = "Hover any control for details · Right-click for menu";
 
 fn fader_style(thumb: Tone, mark: Tone) -> FaderStyle {
     FaderStyle {
@@ -188,6 +196,20 @@ fn link_facts(s: &Shared) -> Vec<ActivityItem> {
     ]
 }
 
+#[derive(Clone, Copy)]
+struct ParamMenuTarget {
+    param: P,
+    label: &'static str,
+    can_copy_paste: bool,
+}
+
+#[derive(Default)]
+struct ParamMenuState {
+    open: bool,
+    target: Option<ParamMenuTarget>,
+    anchor: Point,
+}
+
 #[derive(Default)]
 struct Local {
     mic_panel: bool,
@@ -215,6 +237,7 @@ pub(crate) struct Relay {
     epoch: u64,
     max: [f32; 2],
     local: Local,
+    menu: ParamMenuState,
     shell: ShellWindows<Dialog>,
 }
 
@@ -263,13 +286,90 @@ impl Relay {
             epoch: u64::MAX,
             max: [0.0; 2],
             local: Local::default(),
+            menu: ParamMenuState::default(),
             shell,
         }
     }
 
     fn toggle_shell(&mut self, modal: ShellModal) {
         self.local.mic_panel = false;
+        self.menu = ParamMenuState::default();
         self.shell.shell().toggle(modal);
+    }
+
+    fn poll_param_menu(
+        &mut self,
+        ui: &Ui,
+        param: P,
+        id: Id,
+        label: &'static str,
+        can_copy_paste: bool,
+    ) {
+        if let Some(anchor) = param_menu_trigger(ui, id) {
+            self.menu = ParamMenuState {
+                open: true,
+                target: Some(ParamMenuTarget {
+                    param,
+                    label,
+                    can_copy_paste,
+                }),
+                anchor,
+            };
+        }
+    }
+
+    fn render_param_menu(&mut self, ui: &mut Ui, t: &Tokens) -> Option<El> {
+        if self.shell.covers() {
+            self.menu = ParamMenuState::default();
+        }
+        let Some(target) = self.menu.target.filter(|_| self.menu.open) else {
+            let mut closed = false;
+            let _ = param_menu::<()>(
+                ui,
+                t,
+                PARAM_MENU,
+                &mut closed,
+                Point::new(0.0, 0.0),
+                ParamMenuCaps::new(),
+            );
+            return None;
+        };
+        let norm = self.p.norm(target.param);
+        let default_norm = self.p.default_norm(target.param);
+        let text = self.p.text(target.param);
+        let caps = ParamMenuCaps::new()
+            .header(target.label)
+            .current(norm, &text)
+            .at_default((norm - default_norm).abs() < 1e-4)
+            .exact_entry(false)
+            .copy_paste(target.can_copy_paste);
+        let (el, picked) = param_menu::<()>(
+            ui,
+            t,
+            PARAM_MENU,
+            &mut self.menu.open,
+            self.menu.anchor,
+            caps,
+        );
+        if self.menu.open {
+            ui.trap_focus(PARAM_MENU_POPUP);
+        } else {
+            self.menu.target = None;
+        }
+        match picked {
+            Some(ParamMenuAction::Reset) => {
+                let mut v = self.p.bind(target.param);
+                commit(&mut v, default_norm);
+                ui.request_frame();
+            }
+            Some(ParamMenuAction::Paste(pasted)) if target.can_copy_paste => {
+                let mut v = self.p.bind(target.param);
+                commit(&mut v, pasted);
+                ui.request_frame();
+            }
+            _ => {}
+        }
+        self.menu.open.then_some(el)
     }
 
     #[cfg(test)]
@@ -300,10 +400,23 @@ impl morf::host::View for Relay {
     }
 
     fn cancel(&mut self, _ui: &mut Ui) {
+        self.menu = ParamMenuState::default();
         self.p.cancel();
     }
     fn host_bounds(&self) -> Option<HostBounds> {
         Some(HOST_BOUNDS)
+    }
+    fn claims_key(&self, key: &Key, mods: Mods) -> bool {
+        if self.menu.open {
+            return matches!(
+                key,
+                Key::Escape | Key::Up | Key::Down | Key::Left | Key::Right | Key::Enter | Key::Tab
+            );
+        }
+        if mods.shift && !mods.alt && !mods.command() && *key == Key::F(10) {
+            return true;
+        }
+        self.shell.covers() && *key == Key::Escape
     }
 }
 
@@ -406,6 +519,17 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         on |= enter_room;
         v.p.set(P::Mode, if on { 0.5 } else { 0.0 });
     }
+    let mode_desc = v.p.hints(P::Mode).description;
+    for mode_id in [Id::from("mode:0"), Id::from("mode:1")] {
+        v.poll_param_menu(ui, P::Mode, mode_id, "Mode", false);
+        report_hover(
+            ui,
+            mode_id,
+            ParamMeta::new("Mode", mode_desc, ParamHintFlags::MENU),
+            |out| out.push_str(if on { on_label } else { "Off" }),
+            None,
+        );
+    }
     let picked = match (on, hosting) {
         (false, _) => 0,
         (true, true) => 1,
@@ -422,11 +546,22 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         };
         let labels = [510, 192, 128, 64].map(|cap| format!("{rate}{cap}k"));
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        stepped(ui, t, &mut v.p.bind(P::Quality), &refs)
+        let quality_id = v.p.id(P::Quality);
+        let quality_desc = v.p.hints(P::Quality).description;
+        v.poll_param_menu(ui, P::Quality, quality_id, "Internet quality", false);
+        let el = stepped(ui, t, &mut v.p.bind(P::Quality), &refs)
             .face(Face::Mono)
             .ty(Type::Micro)
             .inline()
-            .el()
+            .el();
+        report_hover(
+            ui,
+            quality_id,
+            ParamMeta::new("Internet quality", quality_desc, ParamHintFlags::MENU),
+            |out| out.push_str(&v.p.text(P::Quality)),
+            None,
+        );
+        el
     };
 
     let tail = match picked {
@@ -609,8 +744,17 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     if picked != 1 {
         v.local.copied.clear();
     }
-    let overlay = v.shell.show(ui, t);
-    plugin_shell("shell", relay_design::stage(t, left, meters))
+    let footer = info_strip(ui, t, IDLE_STATUS).id(INFO_STRIP);
+    let stage = relay_design::with_footer(t, relay_design::stage(t, left, meters), footer);
+    let menu = v.render_param_menu(ui, t);
+    let modal = v.shell.show(ui, t);
+    let overlay = match (modal, menu) {
+        (Some(m), Some(p)) => Some(stack([m, p]).full()),
+        (Some(m), None) => Some(m),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    };
+    plugin_shell("shell", stage)
         .top(top_bar)
         .seams()
         .overlay(overlay)
@@ -671,7 +815,8 @@ fn microphones(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
             };
             let mut gain = tk.gain_db;
             let hot = gain > 0.0;
-            let mut value = Ranged::new(format!("mic-{}", tk.id), &mut gain, GAIN.0..=GAIN.1)
+            let mic_id = format!("mic-{}", tk.id);
+            let mut value = Ranged::new(&mic_id, &mut gain, GAIN.0..=GAIN.1)
                 .name(format!("{name} source gain, dB"))
                 .default(0.0)
                 .unit(" dB");
@@ -687,6 +832,20 @@ fn microphones(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
                 ))
                 .w(stereo_w(t))
                 .el();
+            report_hover(
+                ui,
+                mic_id.as_str(),
+                ParamMeta::new(
+                    "Source gain",
+                    "Per-peer return gain in the local monitor mix",
+                    ParamHintFlags::FINE | ParamHintFlags::RESET,
+                ),
+                |out| {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{gain:+.1} dB");
+                },
+                None,
+            );
             tk.gain_db = gain;
             let icon = match (tk.plugin, muted) {
                 (false, false) => MIC,
@@ -770,28 +929,70 @@ fn meters(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
         .inline()
         .el();
     let [il, ir, ol, or] = v.rails;
-    let mut rail = |ui: &mut Ui, p, l, r, m| {
-        fader(ui, t, &mut v.p.bind(p), stereo(t, l, r, m), false)
-            .style(fader_style(
-                if m { Tone::Dim } else { Tone::Ink },
-                if m { Tone::Dim } else { Tone::Hairline },
-            ))
-            .w(pair)
-            .el()
+    let in_fader = {
+        let id = v.p.id(P::Input);
+        let name = v.p.name(P::Input);
+        let desc = v.p.hints(P::Input).description;
+        v.poll_param_menu(ui, P::Input, id, name, true);
+        let el = fader(
+            ui,
+            t,
+            &mut v.p.bind(P::Input),
+            stereo(t, il, ir, muted[0]),
+            false,
+        )
+        .style(fader_style(
+            if muted[0] { Tone::Dim } else { Tone::Ink },
+            if muted[0] { Tone::Dim } else { Tone::Hairline },
+        ))
+        .w(pair)
+        .el();
+        report_hover(
+            ui,
+            id,
+            ParamMeta::new(name, desc, ParamHintFlags::STANDARD),
+            |out| out.push_str(&v.p.text(P::Input)),
+            None,
+        );
+        el
     };
-    let faders = row([
-        rail(ui, P::Input, il, ir, muted[0]),
-        db_scale(t, &MARKS, FLOOR).w(scale),
-        rail(ui, P::Output, ol, or, muted[1]),
-    ])
-    .align(Align::Stretch);
+    let out_fader = {
+        let id = v.p.id(P::Output);
+        let name = v.p.name(P::Output);
+        let desc = v.p.hints(P::Output).description;
+        v.poll_param_menu(ui, P::Output, id, name, true);
+        let el = fader(
+            ui,
+            t,
+            &mut v.p.bind(P::Output),
+            stereo(t, ol, or, muted[1]),
+            false,
+        )
+        .style(fader_style(
+            if muted[1] { Tone::Dim } else { Tone::Ink },
+            if muted[1] { Tone::Dim } else { Tone::Hairline },
+        ))
+        .w(pair)
+        .el();
+        report_hover(
+            ui,
+            id,
+            ParamMeta::new(name, desc, ParamHintFlags::STANDARD),
+            |out| out.push_str(&v.p.text(P::Output)),
+            None,
+        );
+        el
+    };
+    let faders =
+        row([in_fader, db_scale(t, &MARKS, FLOOR).w(scale), out_fader]).align(Align::Stretch);
     let toggles = relay_design::meter_toggles_row(
         t,
         [
             meter_toggle(
                 ui,
                 t,
-                &mut v.p.bind(P::MuteInput),
+                v,
+                P::MuteInput,
                 SPEAKER_OFF,
                 SPEAKER,
                 Tone::Danger,
@@ -801,7 +1002,8 @@ fn meters(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
             meter_toggle(
                 ui,
                 t,
-                &mut v.p.bind(P::Passthrough),
+                v,
+                P::Passthrough,
                 THRU,
                 THRU,
                 Tone::Accent,
@@ -811,7 +1013,8 @@ fn meters(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
             meter_toggle(
                 ui,
                 t,
-                &mut v.p.bind(P::MuteOutput),
+                v,
+                P::MuteOutput,
                 SPEAKER_OFF,
                 SPEAKER,
                 Tone::Danger,
@@ -827,22 +1030,26 @@ fn meters(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
 fn meter_toggle(
     ui: &mut Ui,
     t: &Tokens,
-    v: &mut impl morf_kit::Value,
+    v: &mut Relay,
+    param: P,
     on_g: S2Icon,
     off_g: S2Icon,
     active: Tone,
-    name: &str,
+    tip_name: &str,
     w: f32,
 ) -> El {
-    let id = v.hit_id();
-    let on = flip(ui, v);
+    let id = v.p.id(param);
+    let param_name = v.p.name(param);
+    let desc = v.p.hints(param).description;
+    v.poll_param_menu(ui, param, id, param_name, false);
+    let on = flip(ui, &mut v.p.bind(param));
     let (variant, tone) = if on {
         (Variant::Solid, active)
     } else {
         (Variant::Soft, Tone::Ink)
     };
     let icon = if on { on_g } else { off_g };
-    button(ui, t, id, name)
+    let el = button(ui, t, id, tip_name)
         .variant(variant)
         .tone(tone)
         .picture(t.size.control, |t, ink| s2_glyph(t, icon, ink, t.size.icon))
@@ -850,7 +1057,15 @@ fn meter_toggle(
         .el()
         .w(w)
         .h(t.size.control)
-        .tip(name)
+        .tip(tip_name);
+    report_hover(
+        ui,
+        id,
+        ParamMeta::new(param_name, desc, ParamHintFlags::MENU),
+        |out| out.push_str(if on { "On" } else { "Off" }),
+        None,
+    );
+    el
 }
 
 fn default_prefs_path() -> Option<PathBuf> {
@@ -1710,6 +1925,290 @@ mod tests {
                         "{param:?} ({standard}, {toggled}): {before:?} -> {after:?} want {want:?}"
                     );
                 }
+            }
+        }
+    }
+
+    fn info_strip_text(h: &Harness<Relay>) -> String {
+        let strip = h.rect(INFO_STRIP);
+        h.ui.scene()
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                morf::renderer::PaintCmd::Text { rect, text, .. } => {
+                    let cx = rect.x + rect.w * 0.5;
+                    let cy = rect.y + rect.h * 0.5;
+                    let inside = cx >= strip.x - 1.0
+                        && cx <= strip.x + strip.w + 1.0
+                        && cy >= strip.y - 1.0
+                        && cy <= strip.y + strip.h + 1.0;
+                    inside.then_some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn rect_center(r: morf::Rect) -> Vec2 {
+        Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.5)
+    }
+
+    fn hover_at(h: &mut Harness<Relay>, pos: Vec2) {
+        h.frame(
+            PointerInput {
+                pos: Some(pos),
+                ..PointerInput::default()
+            }
+            .into(),
+        );
+    }
+
+    fn right_click(h: &mut Harness<Relay>, pos: Vec2) {
+        h.frame(
+            PointerInput {
+                pos: Some(pos),
+                down: Buttons::SECONDARY,
+                pressed: Some(Button::Secondary),
+                ..PointerInput::default()
+            }
+            .into(),
+        );
+        h.frame(
+            PointerInput {
+                pos: Some(pos),
+                released: Some(Button::Secondary),
+                ..PointerInput::default()
+            }
+            .into(),
+        );
+    }
+
+    fn land(h: &mut Harness<Relay>) -> Vec<moose_morf::ParamEdit<P>> {
+        let mut edits = Vec::new();
+        h.view.bridge().drain_edits(&mut edits);
+        for edit in &edits {
+            if let moose_morf::ParamEdit::Set(param, v) = *edit {
+                h.view.params.set_normalized(param.into(), f64::from(v));
+            }
+        }
+        edits
+    }
+
+    fn send_keys(
+        h: &mut Harness<Relay>,
+        keys: &[Key],
+        mods: Mods,
+    ) -> Vec<moose_morf::ParamEdit<P>> {
+        use morf::prelude::KeyPress;
+        h.frame(Input {
+            keys: keys
+                .iter()
+                .copied()
+                .map(|key| KeyPress { key, mods })
+                .collect(),
+            ..Input::default()
+        });
+        let mut edits = land(h);
+        h.frame(Input::default());
+        edits.extend(land(h));
+        edits
+    }
+
+    #[test]
+    fn info_strip_updates_on_frame_zero_hover_and_returns_to_idle() {
+        let mut h = open(SIZE);
+        h.frame(Input::default());
+
+        let strip = h.rect(INFO_STRIP);
+        assert!(
+            (16.0..=32.0).contains(&strip.h),
+            "info_strip should be a single compact footer line, got {}px",
+            strip.h
+        );
+        let idle = info_strip_text(&h);
+        assert!(
+            idle.contains("Hover any control"),
+            "unhovered info_strip must render idle text, got: {idle:?}"
+        );
+
+        let in_pos = rect_center(h.rect(&P::Input.id()));
+        hover_at(&mut h, in_pos);
+        let in_info = info_strip_text(&h);
+        assert!(
+            in_info.contains("Input") && in_info.contains("0.0 dB"),
+            "hovering Input fader must populate info_strip on Frame 0, got: {in_info:?}"
+        );
+
+        let out_pos = rect_center(h.rect(&P::Output.id()));
+        hover_at(&mut h, out_pos);
+        let out_info = info_strip_text(&h);
+        assert!(
+            out_info.contains("Output") && out_info.contains("0.0 dB"),
+            "hovering Output fader must populate info_strip on Frame 0, got: {out_info:?}"
+        );
+
+        let mute_pos = rect_center(h.rect(&P::MuteInput.id()));
+        hover_at(&mut h, mute_pos);
+        let mute_info = info_strip_text(&h);
+        assert!(
+            mute_info.contains("Mute input") && mute_info.contains("Off"),
+            "hovering Mute input toggle must populate info_strip on Frame 0, got: {mute_info:?}"
+        );
+
+        let mode_pos = rect_center(h.rect("mode:1"));
+        hover_at(&mut h, mode_pos);
+        let mode_info = info_strip_text(&h);
+        assert!(
+            mode_info.contains("Mode"),
+            "hovering Mode choice must populate info_strip on Frame 0, got: {mode_info:?}"
+        );
+
+        h.frame(Input::default());
+        let after_idle = info_strip_text(&h);
+        assert!(
+            after_idle.contains("Hover any control"),
+            "unhovered info_strip must return to idle text, got: {after_idle:?}"
+        );
+    }
+
+    #[test]
+    fn param_menu_copy_paste_reset_shift_f10_escape_and_modal_isolation() {
+        let p = params();
+        p.set_normalized(P::Output.into(), 0.25);
+        let mut h = Harness::new(Relay::new(Arc::clone(&p), None), SIZE);
+        h.frame(Input::default());
+
+        let out_pos = rect_center(h.rect(&P::Output.id()));
+        let in_pos = rect_center(h.rect(&P::Input.id()));
+        let out_norm = h.view.p.norm(P::Output);
+
+        // 1. Right-click Output (off default -> Reset enabled): Down 1 = Reset, Down 2 = Copy Value.
+        right_click(&mut h, out_pos);
+        assert!(
+            h.ui.rect(PARAM_MENU_POPUP).is_some(),
+            "right-clicking Output fader must open shared param_menu"
+        );
+        assert!(h.view.claims_key(&Key::Escape, Mods::default()));
+        assert!(h.view.claims_key(&Key::Down, Mods::default()));
+        send_keys(&mut h, &[Key::Down, Key::Down, Key::Enter], Mods::default());
+        let clip = morf_kit_controls::copied_param(&mut h.ui);
+        assert!(
+            clip.is_some_and(|(n, _)| (n - out_norm).abs() < 1e-4),
+            "Copy Value must populate shared ParamClipboard, got {clip:?}"
+        );
+
+        // 2. Right-click Input (at default -> Reset disabled): Down 1 = Copy, Down 2 = Paste.
+        let _ = land(&mut h);
+        right_click(&mut h, in_pos);
+        assert!(h.ui.rect(PARAM_MENU_POPUP).is_some());
+        let paste_edits = send_keys(&mut h, &[Key::Down, Key::Down, Key::Enter], Mods::default());
+        assert!(
+            paste_edits.contains(&moose_morf::ParamEdit::Begin(P::Input))
+                && paste_edits.contains(&moose_morf::ParamEdit::End(P::Input)),
+            "Paste Value must emit atomic Begin/Set/End host bracket: {paste_edits:?}"
+        );
+        assert!(
+            (h.view.p.norm(P::Input) - out_norm).abs() < 1e-4,
+            "Paste Value must copy Output norm onto Input"
+        );
+
+        // 3. Right-click Output (still off default) -> Down 1 = Reset to Default -> 0.0 dB.
+        let default_norm = h.view.p.default_norm(P::Output);
+        right_click(&mut h, out_pos);
+        assert!(h.ui.rect(PARAM_MENU_POPUP).is_some());
+        send_keys(&mut h, &[Key::Down, Key::Enter], Mods::default());
+        assert!(
+            (h.view.p.norm(P::Output) - default_norm).abs() < 1e-4,
+            "Reset to Default must restore Output to 0.0 dB"
+        );
+
+        // 4. Focus Input + Shift+F10 opens param_menu; Escape dismisses it cleanly.
+        assert!(h.view.claims_key(
+            &Key::F(10),
+            Mods {
+                shift: true,
+                ..Mods::default()
+            }
+        ));
+        h.ui.focus(h.view.p.id(P::Input));
+        h.frame(Input::default());
+        send_keys(
+            &mut h,
+            &[Key::F(10)],
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        assert!(
+            h.ui.rect(PARAM_MENU_POPUP).is_some(),
+            "Shift+F10 on focused Input fader must open shared param_menu"
+        );
+        send_keys(&mut h, &[Key::Escape], Mods::default());
+        assert!(
+            h.ui.rect(PARAM_MENU_POPUP).is_none(),
+            "Escape must dismiss param_menu"
+        );
+
+        // 5. Opening shell settings modal isolates and closes param_menu.
+        right_click(&mut h, out_pos);
+        assert!(h.ui.rect(PARAM_MENU_POPUP).is_some());
+        h.view.toggle_shell(ShellModal::Settings);
+        h.frame(Input::default());
+        assert_eq!(h.view.shell.active(), ShellModal::Settings);
+        assert!(
+            h.ui.rect(PARAM_MENU_POPUP).is_none(),
+            "opening shell modal must close param_menu"
+        );
+    }
+
+    #[test]
+    fn min_size_and_default_fit_with_info_strip() {
+        for size in [MIN_SIZE, SIZE] {
+            for hosting in [false, true] {
+                let p = seeded();
+                p.link.0.hosting.store(hosting, Relaxed);
+                if hosting {
+                    p.link.0.set_net(Net::Internet);
+                    p.link.0.peers.store(2, Relaxed);
+                }
+                let h = Harness::new(Relay::new(p, None), size);
+                h.assert_inside(&[
+                    "shell::brand",
+                    "shell::settings",
+                    "room",
+                    "pass",
+                    "status-row",
+                    "meters",
+                    "Input",
+                    "Output",
+                    INFO_STRIP,
+                ]);
+                if hosting {
+                    h.assert_inside(&["link", "copy"]);
+                }
+                let strip = h.rect(INFO_STRIP);
+                let status = h.rect("status-row");
+                let meters = h.rect("meters");
+                let out_fader = h.rect("Output");
+                assert!(
+                    (16.0..=32.0).contains(&strip.h),
+                    "hosting={hosting} @ {size:?}: info_strip height {}",
+                    strip.h
+                );
+                assert!(
+                    out_fader.h >= 24.0,
+                    "hosting={hosting} @ {size:?}: fader height too cramped: {out_fader:?}"
+                );
+                assert!(
+                    status.y + status.h <= strip.y + 0.5,
+                    "hosting={hosting} @ {size:?}: status-row {status:?} overlaps info_strip {strip:?}"
+                );
+                assert!(
+                    meters.y + meters.h <= strip.y + 0.5,
+                    "hosting={hosting} @ {size:?}: meters {meters:?} overlaps info_strip {strip:?}"
+                );
             }
         }
     }
