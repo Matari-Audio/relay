@@ -118,8 +118,8 @@ impl Playout {
         self.render_with_mode(left, right, false)
     }
 
-    /// Like [`render`], but when `host_clocked` is true (Host mixing return
-    /// sources already smoothed by per-source [`StreamPlayout`]), holds a
+    /// Like [`Self::render`], but when `host_clocked` is true (Host mixing return
+    /// sources already smoothed by per-source `StreamPlayout`), holds a
     /// minimal 1-block target so Host return audio is not double-buffered.
     pub fn render_with_mode(
         &mut self,
