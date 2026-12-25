@@ -2212,4 +2212,9 @@ mod tests {
             }
         }
     }
+
+    moose_morf::ui_contract!(|| {
+        let params = Arc::new(RelayParams::default());
+        (build_editor(Arc::clone(&params), None), params)
+    });
 }
