@@ -5,8 +5,8 @@ Three paths. The operator runs signaling only; audio never touches it.
 | Path | Transport | Audio |
 |---|---|---|
 | Plugin ↔ plugin, same LAN | UDP, port 17492+ | f32 PCM, lossless |
-| Plugin ↔ plugin, internet | WebRTC (str0m) | Opus 48 kHz stereo, 192 kbps default ceiling, 10 ms frames |
-| Plugins → browser | WebRTC | host and joined-plugin mix |
+| Plugin ↔ plugin, internet | WebRTC (str0m) | Opus 48 kHz stereo, 192 kbps default ceiling (up to 510 kbps), 5 ms CELT frames + RFC 2198 RED |
+| Plugins → browser | WebRTC | host and joined-plugin mix (10 ms CELT + RFC 2198 RED) |
 
 ## Automatic plugin rooms
 
@@ -98,13 +98,15 @@ or when its connection fails.
   finishes, with a 5 s ceiling. If TURN was deliberately enabled, legacy answers
   wait for full gathering so relay candidates are included. Plugin joiners include
   their known candidates in their answer and then forward later discoveries.
-- Initial `ice` messages contain only `stun:stun.cloudflare.com:3478`.
+- Initial `ice` messages contain only free, unlimited dual STUN servers
+  (`stun:stun.cloudflare.com:3478` and `stun:stun.l.google.com:19302`).
   Once the host accepts a browser by sending an offer, the object includes
-  `servers` in that offer. TURN is disabled by default: only the exact string
+  `servers` in that offer. TURN is disabled by default (`TURN_ENABLED="false"`,
+  guaranteeing $0 media egress cost regardless of traffic): only the exact string
   `TURN_ENABLED="true"` opts in to Cloudflare credentials and `EXTRA_ICE`.
   With the flag missing or disabled, only free STUN is returned, even if
   credentials were previously cached. Cloudflare credentials additionally
-  require `TURN_KEY_ID` and `TURN_KEY_TOKEN`. They are 24 h credentials, cached hourly per
+  require `TURN_KEY_ID` and `TURN_KEY_TOKEN`. They are 10-minute credentials, cached for 5 minutes per
   isolate, with port-53 URLs dropped. Optional `EXTRA_ICE` (JSON) adds a
   self-hosted TURN. Waiting peers, denied peers and plugins do not fetch or
   receive TURN credentials. str0m plugins gather their own candidates and
@@ -112,41 +114,51 @@ or when its connection fails.
   ICE lists; older browser pages need a reload to use TURN with this worker.
 
 Limits in the object:
-- At most 32 peers per room.
+- At most 16 peers per room.
 - Messages over 16 KB are dropped.
-- More than 20 messages a second from a peer socket closes it. Hosts get 80
+- More than 20 messages a second from a peer socket closes it. Hosts get 240
   to allow simultaneous offers and candidate discoveries across a room.
 
 ## WebRTC media
 
-The host offers one `sendrecv` audio m-line: Opus/48000/2, `stereo=1;
-sprop-stereo=1; maxaveragebitrate=510000; useinbandfec=1; minptime=10`, 10 ms
-frames, Opus `RESTRICTED_LOWDELAY`. Its candidates are:
+The host offers one `sendrecv` audio m-line: Opus/48000/2 with RFC 2198 RED
+(`audio/red`, distance `[1]`), `stereo=1; sprop-stereo=1;
+maxaveragebitrate=510000; useinbandfec=1`, Opus `RESTRICTED_LOWDELAY` — 5 ms
+frames (`minptime=5`) plugin-to-plugin and 10 ms frames (`minptime=10`) to
+browsers. Both Host and Guest plugins gather:
 - host candidates, IPv4 and IPv6;
-- server-reflexive candidates from STUN on IPv4 and IPv6 sockets;
+- server-reflexive candidates from dual free STUN on IPv4 and IPv6 sockets (with unique RFC 5389 transaction IDs);
 - a NAT-PMP/PCP or UPnP mapped candidate when the router grants one.
 
 STUN sends up to three probes, 500 ms apart, on each socket with a matching
 server address family. Router mapping begins concurrently. Discoveries are
 added to each existing ICE agent and forwarded over signaling once.
 
-Audio reordering waits for at most four packets or 40 ms before moving past a
-missing packet, replacing str0m's 15-packet/one-second defaults. Contiguous audio
-is delivered immediately. The adaptive playout buffer still absorbs jitter.
+Audio reordering waits for at most two packets or 12 ms before moving past a
+missing packet; isolated single-packet drops are recovered losslessly on the
+very next packet via RFC 2198 RED without stalling playout. Contiguous audio
+is delivered immediately. Both the audio-thread playout and per-source host
+return playout use PI-controlled `Slip` clock-drift compensation and smooth
+3 ms cosine underrun fades, while recognizing sender silence gating without
+inflating latency.
 
 Plugin decoders accept mono and stereo Opus. Missing single-frame packets
 covering up to 60 ms use the native decoder's concealment when the next packet
 arrives, without adding a recovery wait. Longer gaps, including intentional silence, add no concealment
-backlog. The restricted-low-delay encoder uses CELT; `useinbandfec=1` negotiates
-Opus capability with browsers but does not mean plugin packets contain SILK FEC.
-Joining plugins honor their own quality ceiling and gate sustained silence,
-keeping the encoder and RTP clock running for immediate resumption. An ICE
-disconnection gets five seconds to recover before a plugin join retries; the
-browser requests a new offer after three seconds of persistent disconnection.
+backlog. Both Host and Guest run TWCC/REMB bandwidth estimation with wire-rate
+budgeting (probing up to `(2 × ceiling + packet_overhead) / 0.8` so 100% of
+192/256/510 kbps plus RFC 2198 RED and IP/UDP/RTP/SRTP headers is reachable on
+healthy links, dividing `0.8 × estimate - overhead` by 2 while RED is active,
+and shedding RED via `set_red_send(false)` with hysteresis when per-frame Opus
+would drop below 32 kbps) and gate sustained silence (300 ms), keeping the
+encoder and RTP clock running for immediate resumption. An ICE disconnection
+gets two seconds to recover before reconnecting.
 
-The browser answer explicitly requests Opus stereo (`stereo=1`); declaring
-`opus/48000/2` alone does not request stereo reception. Browser microphones
-remain mono.
+The browser answer explicitly requests Opus stereo (`stereo=1`). Browser
+listeners can toggle between **Voice** mode (mono 48 kbps, AEC/NS/AGC, 30 ms
+jitter target, direct `<audio>` playback on 1:1 desktop to preserve Chromium
+AEC3) and **Studio** mode (headphones: stereo 256 kbps, raw capture without
+AEC/NS/AGC/DTX, 15 ms jitter target).
 
 A host at 44.1 kHz resamples to 48 kHz before encoding. A joining plugin
 does the same for its DAW input and decodes the host stream to its own rate.

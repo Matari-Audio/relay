@@ -137,6 +137,14 @@ a { color: var(--accent); text-underline-offset: 3px; }
 #detail, #rtc-help { margin: 0; padding: 8px 10px; border-radius: 0; background: var(--surface); font-size: 12px; line-height: 17px; overflow-wrap: anywhere; }
 #detail.bad { background: color-mix(in srgb, var(--clip) 22%, var(--surface)); color: var(--ink); }
 .about { margin: 0 2px; color: var(--dim); font-size: 12px; line-height: 16px; }
+.toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 48px; padding: 8px 12px; border-radius: 0; text-align: start;
+  background: var(--well); border: 1px solid transparent; transition: border-color var(--effect), background-color var(--effect); }
+.toggle:hover { background: var(--surface); }
+.toggle[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--surface)); }
+.toggle b { display: block; font-size: 13px; font-weight: 500; line-height: 17px; color: var(--ink); }
+.toggle small { display: block; font-size: 11px; line-height: 15px; color: var(--dim); }
+.toggle .pill { flex: none; padding: 3px 8px; border-radius: 0; font-size: 11px; font-weight: 600; background: var(--raised); color: var(--ink); }
+.toggle[aria-pressed="true"] .pill { background: var(--accent); color: var(--on-accent); }
 
 /* ---------- strips: recessed Spectrum 2 mixer bay ---------- */
 #mixer { flex: 0 1 auto; display: flex; min-width: 0; padding: 6px; border-radius: 0; background: var(--well); }
@@ -199,6 +207,10 @@ a { color: var(--accent); text-underline-offset: 3px; }
     <div class="tf"><span class="ms">person</span><label><small>Your name</small><input id="name" autocomplete="nickname" maxlength="24" placeholder="Shown to the room"></label></div>
     <section id="settings" aria-label="More settings" hidden>
       <div class="tf" id="input" hidden><span class="ms">mic</span><label><small>Microphone</small><select id="device"></select></label></div>
+      <button type="button" class="toggle" id="studio" aria-pressed="false" title="Studio mode: 15 ms jitter target, stereo 256 kbps mic, disables browser AEC/NS/AGC (use headphones)">
+        <span><b>Studio audio (headphones)</b><small>Stereo 256 kbps · 15 ms buffer · raw sound</small></span>
+        <span class="pill" id="studio-state">Voice</span>
+      </button>
     </section>
     <div class="meta"><span id="status" role="status" aria-live="polite"></span><span id="kbps" title="Incoming audio bitrate" hidden></span><span id="chips" hidden><span id="route"></span></span><span id="locked" hidden>Password</span><span id="count" hidden></span></div>
     <ul id="who" class="room-only" aria-label="Listening"></ul>
@@ -208,7 +220,7 @@ a { color: var(--accent); text-underline-offset: 3px; }
     <div class="actions">
       <button id="listen" aria-pressed="false"><span class="ms f go">play_arrow</span><span class="ms f stop">stop</span><span id="label">Listen</span></button>
       <button type="button" class="ib" id="mic" aria-pressed="false" aria-label="Talk: send your mic to the room"><span class="ms">mic</span></button>
-      <button type="button" class="ib room-only" id="tune" aria-expanded="false" aria-controls="settings" aria-label="Name and microphone"><span class="ms">tune</span></button>
+      <button type="button" class="ib room-only" id="tune" aria-expanded="false" aria-controls="settings" aria-label="Audio settings and microphone"><span class="ms">tune</span></button>
       <div class="anchor room-only">
         <button type="button" class="ib" id="more" aria-label="More" aria-expanded="false" aria-haspopup="menu" aria-controls="menu"><span class="ms">keyboard_arrow_down</span></button>
         <div class="menu" id="menu" role="menu" hidden>

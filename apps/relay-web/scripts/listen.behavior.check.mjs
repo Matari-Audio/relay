@@ -39,11 +39,12 @@ function browser({ webRtc = true, constructorThrows = false, rejectOffer = false
       if (constructorThrows) throw Error("peer connection blocked");
       this.connectionState = "new"; this.iceGatheringState = "complete"; peers.push(this);
     }
-    async setRemoteDescription() {
+    async setRemoteDescription(desc) {
       if (rejectOffer === "deferred") return new Promise((resolve, reject) => { this.rejectOffer = reject; });
       if (rejectOffer) throw Error("offer rejected");
+      this.remoteDescription = desc;
     }
-    getTransceivers() { return [{ sender: { getParameters: () => ({}) } }]; }
+    getTransceivers() { return [{ sender: { getParameters: () => ({}), replaceTrack: async () => {} } }]; }
     async createAnswer() { return { type: "answer", sdp: "v=0\r\n" }; }
     async setLocalDescription(description) { this.localDescription = description; }
     close() { this.connectionState = "closed"; }
@@ -54,12 +55,18 @@ function browser({ webRtc = true, constructorThrows = false, rejectOffer = false
       return receiver;
     }
   }
-  const node = () => ({ connect() { return node(); }, disconnect() {}, gain: { setTargetAtTime() {} } });
+  const micConstraints = [], masterGains = [];
+  let rafCalls = 0, cancelRafCalls = 0;
+  const node = (isMaster = false) => ({
+    connect() { return node(); },
+    disconnect() {},
+    gain: { setTargetAtTime(v) { if (isMaster) masterGains.push(v); } },
+  });
   class Audio {
-    constructor() { this.currentTime = 0; this.destination = {}; }
+    constructor() { this.currentTime = 0; this.destination = {}; this._gains = 0; }
     resume() { return Promise.resolve(); }
     createMediaStreamSource() { return node(); }
-    createGain() { return node(); }
+    createGain() { return node(++this._gains === 2); }
     createChannelSplitter() { return node(); }
     createAnalyser() { return node(); }
   }
@@ -69,16 +76,20 @@ function browser({ webRtc = true, constructorThrows = false, rejectOffer = false
     window: { RTCPeerConnection: webRtc ? Peer : undefined, top: topWindow, self: embedded ? {} : topWindow }, localStorage: storage, location: { pathname, protocol: "https:", host: "relay.test" },
     performance: { now: () => now }, WebSocket: Socket, AudioContext: Audio,
     navigator: { mediaDevices: {
-      getUserMedia: () => new Promise((resolve, reject) => micRequests.push({ resolve, reject })),
+      getUserMedia: (opts) => { micConstraints.push(opts); return new Promise((resolve, reject) => micRequests.push({ resolve, reject })); },
       enumerateDevices: async () => [],
     } },
     RTCPeerConnection: webRtc ? Peer : undefined, slug: (s) => s, auth: async () => "credential",
     setTimeout: (fn, ms) => { const id = ++nextTimer; timers.set(id, { at: now + ms, fn }); return id; },
-    clearTimeout: (id) => timers.delete(id), setInterval() {}, requestAnimationFrame() {},
+    clearTimeout: (id) => timers.delete(id), setInterval() {},
+    requestAnimationFrame: () => ++rafCalls,
+    cancelAnimationFrame: () => { cancelRafCalls++; },
   });
   vm.runInContext(source, context);
   return {
-    elements, sockets, micRequests, storage,
+    elements, sockets, micRequests, micConstraints, masterGains, storage,
+    get rafCalls() { return rafCalls; },
+    get cancelRafCalls() { return cancelRafCalls; },
     get peers() { return peers.filter((peer) => peer.connectionState !== "closed"); },
     click: () => element("form").onsubmit({ preventDefault() {} }),
     status: () => element("status").textContent,
@@ -279,4 +290,75 @@ test("sets 30 ms jitter buffer units (0.03 s playoutDelayHint, 30 ms jitterBuffe
   const receiver = page.peers[0].track();
   assert.equal(receiver.playoutDelayHint, 0.03);
   assert.equal(receiver.jitterBufferTarget, 30);
+});
+
+test("studio mode lowers jitter target to 15 ms and disables AEC/NS/AGC for stereo music", async () => {
+  const page = browser();
+  page.elements.get("studio").onclick();
+  assert.equal(page.storage.studioMode, "1");
+  page.click();
+  const socket = page.sockets[0];
+  socket.message({ t: "ice", servers: [] });
+  await flush();
+  socket.message(offer);
+  await flush();
+  const receiver = page.peers[0].track();
+  assert.equal(receiver.playoutDelayHint, 0.015);
+  assert.equal(receiver.jitterBufferTarget, 15);
+  page.elements.get("mic").onclick();
+  assert.equal(page.micConstraints[0].audio.channelCount, 2);
+  assert.equal(page.micConstraints[0].audio.echoCancellation, false);
+  assert.equal(page.micConstraints[0].audio.noiseSuppression, false);
+  assert.equal(page.micConstraints[0].audio.autoGainControl, false);
+});
+
+test("browser websocket keeps reconnecting past 3 drops without permanent surrender", async () => {
+  const page = browser();
+  page.click();
+  for (let i = 0; i < 5; i++) {
+    const before = page.sockets.length;
+    page.sockets.at(-1).close();
+    // Advance in small steps until the jittered backoff reconnects without
+    // overshooting the fresh socket's 15 s connect deadline.
+    for (let t = 0; t < 20 && page.sockets.length === before; t++) page.advance(1_000);
+    assert.equal(page.sockets.length, before + 1, `reconnect #${i + 1} opened`);
+  }
+  assert.equal(page.sockets.length, 6, "keeps reconnecting indefinitely");
+  assert.match(page.status(), /reconnecting|connecting/i);
+});
+
+test("direct <audio> output preserves AEC3 at <=0 dB and falls back to Web Audio when boosted >0 dB", async () => {
+  const page = browser();
+  page.click();
+  const socket = page.sockets[0];
+  socket.message({ t: "ice", servers: [] });
+  await flush();
+  socket.message(offer);
+  await flush();
+  page.peers[0].track();
+  // Default 0 dB Voice mode: unmuted native <audio> element, Web Audio master = 0.
+  assert.equal(page.elements.get("out").muted, false);
+  assert.equal(page.masterGains.at(-1), 0);
+  // Boost strip to +6 dB: switches to Web Audio so neither output goes silent!
+  const stripInput = page.elements.get("strip>input");
+  stripInput.value = "6";
+  stripInput.oninput();
+  assert.equal(page.elements.get("out").muted, true);
+  assert.equal(page.masterGains.at(-1), 1);
+  // Studio mode also routes through Web Audio.
+  stripInput.value = "0";
+  stripInput.oninput();
+  assert.equal(page.elements.get("out").muted, false);
+  page.elements.get("studio").onclick();
+  assert.equal(page.elements.get("out").muted, true);
+  assert.equal(page.masterGains.at(-1), 1);
+});
+
+test("meter animation loop stays 0 Hz while idle and cancels on stop", () => {
+  const page = browser();
+  assert.equal(page.rafCalls, 0, "idle page never schedules rAF");
+  page.click();
+  assert.equal(page.rafCalls, 1, "active session starts rAF");
+  page.click();
+  assert.equal(page.cancelRafCalls, 1, "stopping cancels rAF");
 });

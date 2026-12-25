@@ -1,5 +1,5 @@
 // RELAY signaling: one Durable Object per room forwards JSON between the host
-// plugin and its peers. See docs/protocol.md. Audio never passes through here.
+// plugin and its peers. See docs/protocol.md. Audio never passes through here ($0 media cost).
 import { DurableObject } from "cloudflare:workers";
 
 export interface Env {
@@ -14,7 +14,11 @@ export interface Env {
 const MAX_PEERS = 16;
 const MAX_BYTES = 16 * 1024;
 const MAX_PER_SECOND = 20;
-const STUN: RTCIceServer = { urls: "stun:stun.cloudflare.com:3478" };
+// Dual free, unlimited STUN servers maximize $0 direct P2P NAT traversal (IPv4 + IPv6).
+const STUN_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.cloudflare.com:3478" },
+  { urls: "stun:stun.l.google.com:19302" },
+];
 
 type Msg = Record<string, unknown>;
 type RTCIceServer = { urls: string | string[]; username?: string; credential?: string };
@@ -26,6 +30,9 @@ type Tag =
 
 const cleanName = (value: unknown) => typeof value === "string"
   ? value.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 24) : "";
+
+const validUfrag = (u: unknown): u is string =>
+  typeof u === "string" && /^[a-zA-Z0-9+/]{4,256}$/.test(u);
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
@@ -41,13 +48,14 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 // Short-lived (10 min) TURN credentials; coalesce concurrent mints per isolate.
+// Disabled by default (TURN_ENABLED="false") so media costs stay strictly $0.
 let turn: { at: number; servers: RTCIceServer[] } | undefined;
 let turnInFlight: Promise<void> | undefined;
 
 export async function iceServers(env: Env): Promise<RTCIceServer[]> {
-  // Relay access is opt-in, even if secrets, extra servers or cached credentials exist.
-  if (env.TURN_ENABLED !== "true") return [STUN];
-  let servers = [STUN];
+  // Relay access is strictly opt-in, even if secrets, extra servers or cached credentials exist.
+  if (env.TURN_ENABLED !== "true") return [...STUN_SERVERS];
+  let servers = [...STUN_SERVERS];
   if (env.TURN_KEY_ID && env.TURN_KEY_TOKEN) {
     if (!turn || Date.now() - turn.at > 300_000) {
       turnInFlight ??= (async () => {
@@ -160,8 +168,8 @@ export class Room extends DurableObject<Env> {
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, tags);
     server.serializeAttachment(tag);
-    // TURN is only needed once the host accepts a browser listener.
-    send(server, { t: "ice", servers: [STUN], ...(automatic ? { role: isHost ? "host" : "peer" } : {}) });
+    // Initial ICE uses free dual STUN only ($0 media cost).
+    send(server, { t: "ice", servers: [...STUN_SERVERS], ...(automatic ? { role: isHost ? "host" : "peer" } : {}) });
     if (isHost) for (const p of this.peers()) send(p, { t: "host" });
     else if (!this.host()) send(server, { t: "error", code: "no-host" });
     if (isHost) this.roster();
@@ -206,7 +214,7 @@ export class Room extends DurableObject<Env> {
         && to?.readyState === WebSocket.OPEN
         && (to.deserializeAttachment() as { in?: boolean }).in
         && typeof msg.candidate === "string" && msg.candidate.length <= 2048
-        && typeof msg.ufrag === "string" && /^[a-zA-Z0-9+/]{4,256}$/.test(msg.ufrag)) {
+        && validUfrag(msg.ufrag)) {
         send(to, { t: "candidate", candidate: msg.candidate, ufrag: msg.ufrag });
       } else if (msg.t === "sources" && this.host() === ws && to?.readyState === WebSocket.OPEN
         && (to.deserializeAttachment() as { in?: boolean }).in
@@ -222,7 +230,7 @@ export class Room extends DurableObject<Env> {
       const { kind, auth } = msg;
       if ((kind !== "web" && kind !== "plugin") || typeof auth !== "string" || !/^[0-9a-f]{16}$/.test(auth)) return;
       ws.serializeAttachment({ ...tag, kind, name: kind === "web" ? cleanName(msg.name) : "" });
-      // `mix: "sources"`: this browser can play one track per person (docs/specs/m3-listen-room.md).
+      // `mix: "sources"`: this browser can play one track per person.
       const mix = kind === "web" && msg.mix === "sources" ? { mix: "sources" } : {};
       if (host) send(host, { t: "hello", id: tag.id, kind, auth, ...mix });
       else send(ws, { t: "error", code: "no-host" });
@@ -236,7 +244,7 @@ export class Room extends DurableObject<Env> {
       send(host, { t: "answer", id: tag.id, sdp: msg.sdp });
     } else if (msg.t === "candidate" && tag.in
       && typeof msg.candidate === "string" && msg.candidate.length <= 2048
-      && typeof msg.ufrag === "string" && /^[a-zA-Z0-9+/]{4,256}$/.test(msg.ufrag)) {
+      && validUfrag(msg.ufrag)) {
       send(host, { t: "candidate", id: tag.id, candidate: msg.candidate, ufrag: msg.ufrag });
     }
   }
