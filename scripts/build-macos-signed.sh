@@ -86,9 +86,39 @@ ditto "$bundles/$NAME.clap" "$pkgroot/Library/Audio/Plug-Ins/CLAP/$NAME.clap"
 ditto "$bundles/$NAME.vst3" "$pkgroot/Library/Audio/Plug-Ins/VST3/$NAME.vst3"
 ditto "$bundles/$NAME.component" "$pkgroot/Library/Audio/Plug-Ins/Components/$NAME.component"
 
+comp_plist="$work_dir/components.plist"
+# Disable bundle relocation and version checking so macOS Installer never skips
+# installing 0.x releases over older bundles stamped with 1.0.
+pkgbuild --analyze --root "$pkgroot" "$comp_plist"
+python3 - "$comp_plist" <<'PY'
+import pathlib
+import plistlib
+import sys
+
+
+def patch_bundles(entries):
+    count = 0
+    for entry in entries:
+        if isinstance(entry, dict):
+            entry["BundleIsRelocatable"] = False
+            entry["BundleIsVersionChecked"] = False
+            count += 1
+            if isinstance(entry.get("ChildBundles"), list):
+                count += patch_bundles(entry["ChildBundles"])
+    return count
+
+
+plist_path = pathlib.Path(sys.argv[1])
+components = plistlib.loads(plist_path.read_bytes())
+if not isinstance(components, list) or patch_bundles(components) == 0:
+    raise SystemExit(f"Expected at least one bundle entry in {plist_path}")
+plist_path.write_bytes(plistlib.dumps(components))
+PY
+
 mkdir -p -- "$OUTPUT_DIR"
 pkg="$OUTPUT_DIR/$NAME-${version}-macos.pkg"
-pkgbuild --root "$pkgroot" --identifier com.matariaudio.relay.pkg --version "$version" \
+pkgbuild --root "$pkgroot" --component-plist "$comp_plist" \
+  --identifier com.matariaudio.relay.pkg --version "$version" \
   --install-location / --sign "$APPLE_DEVELOPER_ID_INSTALLER" --keychain "$keychain" "$pkg"
 
 xcrun notarytool submit "$pkg" \
