@@ -8,9 +8,9 @@ pub mod tokens;
 
 pub use tokens::{ASPECT_RATIO, DESIGN_SIZE, MAX_SIZE, MIN_SIZE, SIZE, icon};
 
-use morf::prelude::{Align, El, Len};
+use morf::prelude::{Align, El, Len, col};
 use morf_kit::plane::{Role, Skin};
-use morf_kit::{Tokens, container};
+use morf_kit::{Tokens, container, rule};
 
 /// Top workspace bar: Matari wordmark + mode switch on the left,
 /// utility actions on the right, separated from the stage by `plugin_shell(...).seams()`.
@@ -45,6 +45,19 @@ pub fn stage(t: &Tokens, left: El, meters: El) -> El {
     container::strip_nowrap(t, [left.basis(0.0).grow(1.0).clip(), meters])
         .pad((t.space.s, t.space.xl, t.space.s, t.space.l))
         .align(Align::Stretch)
+}
+
+/// Wraps `body` above a flush docked footer strip separated by a quiet structural hairline.
+#[must_use]
+pub fn with_footer(t: &Tokens, body: El, footer: El) -> El {
+    col([
+        body.grow(1.0).basis(0.0).min_h(0.0),
+        rule(t).fixed().pass_through(),
+        footer.fixed(),
+    ])
+    .align(Align::Stretch)
+    .grow(1.0)
+    .min_h(0.0)
 }
 
 /// Right-side meter stack frame matching [`meters_w`].
