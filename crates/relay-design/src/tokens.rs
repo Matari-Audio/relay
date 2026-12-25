@@ -1,9 +1,8 @@
-//! RELAY's tokens: Adobe Spectrum 2 dark, derived from one [`ThemeSpec`].
+//! RELAY's tokens: the kit's default look, Adobe Spectrum 2 dark.
 //! The only file in RELAY that holds raw values.
 
-use morf::prelude::Color;
 use morf::theme::ColorTokens;
-use morf_kit::{Radii, Style, ThemeSpec, Tokens, tokens_from_style};
+use morf_kit::{ThemeSpec, Tokens};
 use morf_kit_data::s2_icons::{S2Icon, s2_icon_font};
 
 /// Adobe Spectrum 2 icon glyphs from `morf-kit-data::s2_icons`.
@@ -34,26 +33,17 @@ pub const SIZE: (u32, u32) = (616, 218);
 pub const MIN_SIZE: (u32, u32) = (440, 156);
 pub const MAX_SIZE: (u32, u32) = (1760, 624);
 
-/// Spectrum 2 dark theme seed (`gray-50` ground, `blue-900` accent).
+/// The colours that RELAY ships with.
 #[must_use]
 pub fn spec() -> ThemeSpec {
-    ThemeSpec::new(Color::from_rgb8(27, 27, 27), Color::from_rgb8(86, 129, 255))
+    morf_kit_data::studio_fonts::spectrum2_dark_spec()
 }
 
-/// Loads RELAY's unified Spectrum 2 dark [`Tokens`] with studio typography and Spectrum 2 icons.
+/// The kit's default look, with tabular figures and the Spectrum 2 icons.
 #[must_use]
 pub fn load() -> Tokens {
-    let mut t = tokens_from_style(&Style {
-        spec: spec(),
-        body_px: 12.0,
-        radii: Radii {
-            control: 0.0,
-            panel: 0.0,
-            pill: 0.0,
-        },
-        ..Style::STUDIO
-    });
-    morf_kit_data::studio_fonts::apply_studio_fonts(&mut t);
+    let mut t = morf_kit_data::studio_fonts::spectrum2_dark();
+    t.fonts.mono = Some(morf_kit_data::studio_fonts::mono_regular());
     t.fonts.icons = Some(s2_icon_font());
     t
 }
