@@ -1155,7 +1155,7 @@ fn build_editor(params: Arc<RelayParams>, prefs_path: Option<PathBuf>) -> Plugin
 mod tests {
     use super::*;
     use moose_morf::testing::{Harness, assert_editor_contract, assert_wakes, near};
-    use moose_morf::{MorfEditor, NativeEvent, NativeMods, Param, ParentWindow};
+    use moose_morf::{MorfEditor, NativeButton, NativeEvent, NativeMods, Param, ParentWindow};
     use moose_params::Params as _;
     use morf::host::View as _;
     use morf::prelude::{Button, Buttons, Input, Key, PointerInput, Size, Vec2};
@@ -1517,13 +1517,13 @@ mod tests {
             let (px, py) = center_px(&ed, &param.id(), scale);
             for ev in [
                 NativeEvent::PointerMove(px, py, m),
-                NativeEvent::PointerDown(1, px, py, m),
+                NativeEvent::PointerDown(NativeButton::Primary, px, py, m),
             ] {
                 ed.window_mut().push_event(ev);
             }
             assert!(ed.tick(1.0 / 60.0).unwrap());
             ed.window_mut()
-                .push_event(NativeEvent::PointerUp(1, px, py, m));
+                .push_event(NativeEvent::PointerUp(NativeButton::Primary, px, py, m));
             assert!(ed.tick(1.0 / 60.0).unwrap());
             let mut edits = Vec::new();
             ed.driver().view().bridge().drain_edits(&mut edits);
@@ -1788,14 +1788,14 @@ mod tests {
                 "gpu-open-d",
                 &[
                     NativeEvent::PointerMove(ax, ay, m),
-                    NativeEvent::PointerDown(1, ax, ay, m),
+                    NativeEvent::PointerDown(NativeButton::Primary, ax, ay, m),
                 ],
                 &mut et,
                 &mut ef,
             );
             sync(
                 "gpu-open-u",
-                &[NativeEvent::PointerUp(1, ax, ay, m)],
+                &[NativeEvent::PointerUp(NativeButton::Primary, ax, ay, m)],
                 &mut et,
                 &mut ef,
             );
@@ -1819,14 +1819,14 @@ mod tests {
                 "gpu-cls-d",
                 &[
                     NativeEvent::PointerMove(cx, cy, m),
-                    NativeEvent::PointerDown(1, cx, cy, m),
+                    NativeEvent::PointerDown(NativeButton::Primary, cx, cy, m),
                 ],
                 &mut et,
                 &mut ef,
             );
             sync(
                 "gpu-cls-u",
-                &[NativeEvent::PointerUp(1, cx, cy, m)],
+                &[NativeEvent::PointerUp(NativeButton::Primary, cx, cy, m)],
                 &mut et,
                 &mut ef,
             );
