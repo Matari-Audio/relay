@@ -11,16 +11,15 @@ use std::time::Instant;
 use moose_core::editor::{Editor, PluginContext};
 use moose_morf::kit::{append_plugin_utm, open_url, sync_diagnostics_setting};
 use moose_morf::{EditorWindows, Params, PluginEditor, WakeSlot};
-use morf::geometry::Point;
 use morf::prelude::{Align, El, HostBounds, Id, Justify, Key, Mods, Ui, row, spacer, stack};
 use morf::theme::ColorTokens;
 use morf_kit::{
-    Bind, Face, Ranged, Tokens, Tone, Type, activated, commit, container, dot, flip, ink_text,
-    label, vertical_label,
+    Bind, Face, Ranged, Tokens, Tone, Type, activated, container, dot, flip, ink_text, label,
+    vertical_label,
 };
 use morf_kit_controls::{
-    FaderStyle, ParamHintFlags, ParamMenuAction, ParamMenuCaps, ParamMeta, Variant, button, choice,
-    fader, info_strip, param_menu, param_menu_trigger, report_hover, s2_glyph, stepped,
+    FaderStyle, ParamHintFlags, ParamMenu, ParamMenuCaps, ParamMeta, Variant, button, choice,
+    fader, info_strip, report_hover, s2_glyph, stepped,
 };
 use morf_kit_data::studio_fonts::use_studio_fonts;
 use morf_kit_data::{Ballistics, S2Icon, db_scale, meter, peak_readout, stereo, stereo_w};
@@ -52,6 +51,7 @@ const FIELD_MAX_CHARS: usize = 64;
 const MARKS: [i32; 4] = [0, -12, -24, -48];
 const UNITY: f64 = -GAIN.0 as f64 / (GAIN.1 - GAIN.0) as f64;
 const PARAM_MENU: &str = "relay::param_menu";
+#[cfg(test)]
 const PARAM_MENU_POPUP: &str = "relay::param_menu:menu";
 const INFO_STRIP: &str = "relay::info_strip";
 const IDLE_STATUS: &str = "Hover any control for details · Right-click for menu";
@@ -196,18 +196,8 @@ fn link_facts(s: &Shared) -> Vec<ActivityItem> {
     ]
 }
 
-#[derive(Clone, Copy)]
-struct ParamMenuTarget {
-    param: P,
-    label: &'static str,
-    can_copy_paste: bool,
-}
-
-#[derive(Default)]
-struct ParamMenuState {
-    open: bool,
-    target: Option<ParamMenuTarget>,
-    anchor: Point,
+fn param_supports_copy_paste(param: P) -> bool {
+    matches!(param, P::Input | P::Output)
 }
 
 #[derive(Default)]
@@ -237,7 +227,7 @@ pub(crate) struct Relay {
     epoch: u64,
     max: [f32; 2],
     local: Local,
-    menu: ParamMenuState,
+    menu: ParamMenu<P>,
     shell: ShellWindows<Dialog>,
 }
 
@@ -286,90 +276,32 @@ impl Relay {
             epoch: u64::MAX,
             max: [0.0; 2],
             local: Local::default(),
-            menu: ParamMenuState::default(),
+            menu: ParamMenu::new(),
             shell,
         }
     }
 
     fn toggle_shell(&mut self, modal: ShellModal) {
         self.local.mic_panel = false;
-        self.menu = ParamMenuState::default();
+        self.menu.close();
         self.shell.shell().toggle(modal);
-    }
-
-    fn poll_param_menu(
-        &mut self,
-        ui: &Ui,
-        param: P,
-        id: Id,
-        label: &'static str,
-        can_copy_paste: bool,
-    ) {
-        if let Some(anchor) = param_menu_trigger(ui, id) {
-            self.menu = ParamMenuState {
-                open: true,
-                target: Some(ParamMenuTarget {
-                    param,
-                    label,
-                    can_copy_paste,
-                }),
-                anchor,
-            };
-        }
     }
 
     fn render_param_menu(&mut self, ui: &mut Ui, t: &Tokens) -> Option<El> {
         if self.shell.covers() {
-            self.menu = ParamMenuState::default();
+            self.menu.close();
         }
-        let Some(target) = self.menu.target.filter(|_| self.menu.open) else {
-            let mut closed = false;
-            let _ = param_menu::<()>(
-                ui,
-                t,
-                PARAM_MENU,
-                &mut closed,
-                Point::new(0.0, 0.0),
-                ParamMenuCaps::new(),
-            );
+        let Some(param) = self.menu.target() else {
+            let mut dummy = self.p.bind(P::Output);
+            let _ = self
+                .menu
+                .render_for(ui, t, PARAM_MENU, &mut dummy, ParamMenuCaps::default());
             return None;
         };
-        let norm = self.p.norm(target.param);
-        let default_norm = self.p.default_norm(target.param);
-        let text = self.p.text(target.param);
-        let caps = ParamMenuCaps::new()
-            .header(target.label)
-            .current(norm, &text)
-            .at_default((norm - default_norm).abs() < 1e-4)
-            .exact_entry(false)
-            .copy_paste(target.can_copy_paste);
-        let (el, picked) = param_menu::<()>(
-            ui,
-            t,
-            PARAM_MENU,
-            &mut self.menu.open,
-            self.menu.anchor,
-            caps,
-        );
-        if self.menu.open {
-            ui.trap_focus(PARAM_MENU_POPUP);
-        } else {
-            self.menu.target = None;
-        }
-        match picked {
-            Some(ParamMenuAction::Reset) => {
-                let mut v = self.p.bind(target.param);
-                commit(&mut v, default_norm);
-                ui.request_frame();
-            }
-            Some(ParamMenuAction::Paste(pasted)) if target.can_copy_paste => {
-                let mut v = self.p.bind(target.param);
-                commit(&mut v, pasted);
-                ui.request_frame();
-            }
-            _ => {}
-        }
-        self.menu.open.then_some(el)
+        let caps = ParamMenuCaps::default().copy_paste(param_supports_copy_paste(param));
+        let mut bound = self.p.bind(param);
+        let (el, _picked) = self.menu.render_for(ui, t, PARAM_MENU, &mut bound, caps);
+        el
     }
 
     #[cfg(test)]
@@ -400,14 +332,14 @@ impl morf::host::View for Relay {
     }
 
     fn cancel(&mut self, _ui: &mut Ui) {
-        self.menu = ParamMenuState::default();
+        self.menu.close();
         self.p.cancel();
     }
     fn host_bounds(&self) -> Option<HostBounds> {
         Some(HOST_BOUNDS)
     }
     fn claims_key(&self, key: &Key, mods: Mods) -> bool {
-        if self.menu.open {
+        if self.menu.is_open() {
             return matches!(
                 key,
                 Key::Escape | Key::Up | Key::Down | Key::Left | Key::Right | Key::Enter | Key::Tab
@@ -520,8 +452,11 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         v.p.set(P::Mode, if on { 0.5 } else { 0.0 });
     }
     let mode_desc = v.p.hints(P::Mode).description;
+    v.menu.poll(
+        ui,
+        [(P::Mode, Id::from("mode:0")), (P::Mode, Id::from("mode:1"))],
+    );
     for mode_id in [Id::from("mode:0"), Id::from("mode:1")] {
-        v.poll_param_menu(ui, P::Mode, mode_id, "Mode", false);
         report_hover(
             ui,
             mode_id,
@@ -548,7 +483,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         let quality_id = v.p.id(P::Quality);
         let quality_desc = v.p.hints(P::Quality).description;
-        v.poll_param_menu(ui, P::Quality, quality_id, "Internet quality", false);
+        v.menu.poll_one(ui, P::Quality, quality_id);
         let el = stepped(ui, t, &mut v.p.bind(P::Quality), &refs)
             .face(Face::Mono)
             .ty(Type::Micro)
@@ -718,7 +653,8 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     top_start.push(title);
     top_start.push(mode_switch.el);
     top_start.extend(talk);
-    let top_bar = relay_design::top_bar(t, top_start, [settings_btn.el().tip("Settings")]);
+    let top_bar = container::bar(t, top_start, [settings_btn.el().tip("Settings")])
+        .pad((t.space.l, t.space.s));
 
     let body = if picked == 1 && v.local.mic_panel {
         microphones(ui, t, v)
@@ -745,7 +681,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         v.local.copied.clear();
     }
     let footer = info_strip(ui, t, IDLE_STATUS).id(INFO_STRIP);
-    let stage = relay_design::with_footer(t, relay_design::stage(t, left, meters), footer);
+    let stage = relay_design::stage(t, left, meters);
     let menu = v.render_param_menu(ui, t);
     let modal = v.shell.show(ui, t);
     let overlay = match (modal, menu) {
@@ -756,6 +692,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     };
     plugin_shell("shell", stage)
         .top(top_bar)
+        .footer(footer)
         .seams()
         .overlay(overlay)
         .el(ui, t)
@@ -933,7 +870,7 @@ fn meters(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
         let id = v.p.id(P::Input);
         let name = v.p.name(P::Input);
         let desc = v.p.hints(P::Input).description;
-        v.poll_param_menu(ui, P::Input, id, name, true);
+        v.menu.poll_one(ui, P::Input, id);
         let el = fader(
             ui,
             t,
@@ -960,7 +897,7 @@ fn meters(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
         let id = v.p.id(P::Output);
         let name = v.p.name(P::Output);
         let desc = v.p.hints(P::Output).description;
-        v.poll_param_menu(ui, P::Output, id, name, true);
+        v.menu.poll_one(ui, P::Output, id);
         let el = fader(
             ui,
             t,
@@ -1041,7 +978,7 @@ fn meter_toggle(
     let id = v.p.id(param);
     let param_name = v.p.name(param);
     let desc = v.p.hints(param).description;
-    v.poll_param_menu(ui, param, id, param_name, false);
+    v.menu.poll_one(ui, param, id);
     let on = flip(ui, &mut v.p.bind(param));
     let (variant, tone) = if on {
         (Variant::Solid, active)
@@ -2183,6 +2120,7 @@ mod tests {
                     "meters",
                     "Input",
                     "Output",
+                    "shell::footer-seam",
                     INFO_STRIP,
                 ]);
                 if hosting {
