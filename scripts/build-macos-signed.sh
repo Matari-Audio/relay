@@ -117,7 +117,14 @@ PY
 
 mkdir -p -- "$OUTPUT_DIR"
 pkg="$OUTPUT_DIR/$NAME-${version}-macos.pkg"
-pkgbuild --root "$pkgroot" --component-plist "$comp_plist" \
+# macOS keeps its list of Audio Units in memory. Stopping the registry makes it read the list
+# again, so hosts see the plugin without a restart. This must never fail the installer.
+pkg_scripts="$work_dir/pkg-scripts"
+mkdir -p "$pkg_scripts"
+printf '%s\n' '#!/bin/bash' 'killall -9 AudioComponentRegistrar 2>/dev/null || true' 'exit 0' \
+  > "$pkg_scripts/postinstall"
+chmod 755 "$pkg_scripts/postinstall"
+pkgbuild --root "$pkgroot" --component-plist "$comp_plist" --scripts "$pkg_scripts" \
   --identifier com.matariaudio.relay.pkg --version "$version" \
   --install-location / --sign "$APPLE_DEVELOPER_ID_INSTALLER" --keychain "$keychain" "$pkg"
 
