@@ -19,5 +19,5 @@
   // TURN stays off until deliberately enabled, even when credentials are configured.
   "vars": { "TURN_ENABLED": "false" },
   // Opt-in secrets: TURN_KEY_ID, TURN_KEY_TOKEN. Optional var EXTRA_ICE (JSON).
-  "observability": { "enabled": true, "head_sampling_rate": 0.01 }
+  "observability": { "enabled": true, "head_sampling_rate": 1 }
 }

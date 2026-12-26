@@ -107,8 +107,13 @@ const send = (ws: WebSocket | undefined, msg: Msg) => {
 };
 
 export class Room extends DurableObject<Env> {
+  private log(ev: string, data: Msg = {}) {
+    console.log(JSON.stringify({ ev, room: this.ctx.id.toString().slice(0, 12), ...data }));
+  }
+
   // Refuse via Hibernation API so the Durable Object is never disqualified from hibernating.
   private refuse(code: string): Response {
+    this.log("refuse", { code });
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, ["refused"]);
     send(server, { t: "error", code });
@@ -168,6 +173,12 @@ export class Room extends DurableObject<Env> {
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, tags);
     server.serializeAttachment(tag);
+    this.log("join", {
+      role: isHost ? "host" : "peer",
+      auto: automatic,
+      host: !!this.host(),
+      peers: this.peers().length,
+    });
     // Initial ICE uses free dual STUN only ($0 media cost).
     send(server, { t: "ice", servers: [...STUN_SERVERS], ...(automatic ? { role: isHost ? "host" : "peer" } : {}) });
     if (isHost) for (const p of this.peers()) send(p, { t: "host" });
@@ -232,6 +243,7 @@ export class Room extends DurableObject<Env> {
       ws.serializeAttachment({ ...tag, kind, name: kind === "web" ? cleanName(msg.name) : "" });
       // `mix: "sources"`: this browser can play one track per person.
       const mix = kind === "web" && msg.mix === "sources" ? { mix: "sources" } : {};
+      this.log("hello", { kind, ...(mix.mix ? { mix: mix.mix } : {}), host: !!host });
       if (host) send(host, { t: "hello", id: tag.id, kind, auth, ...mix });
       else send(ws, { t: "error", code: "no-host" });
     } else if (msg.t === "name" && tag.kind === "web") {
@@ -250,7 +262,7 @@ export class Room extends DurableObject<Env> {
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string) {
-    this.gone(ws);
+    this.gone(ws, code);
     try {
       ws.close(code === 1005 ? 1000 : code, reason);
     } catch {
@@ -262,7 +274,7 @@ export class Room extends DurableObject<Env> {
     this.gone(ws);
   }
 
-  gone(ws: WebSocket) {
+  gone(ws: WebSocket, code?: number) {
     const tag = ws.deserializeAttachment() as Tag | null;
     try {
       ws.serializeAttachment(null); // close and error can both fire; report once
@@ -270,9 +282,22 @@ export class Room extends DurableObject<Env> {
       // Too late to mark; a duplicate leave is harmless.
     }
     if (tag?.role === "peer") {
+      this.log("leave", {
+        role: "peer",
+        ...(tag.kind ? { kind: tag.kind } : {}),
+        admitted: !!tag.in,
+        ...(code !== undefined ? { code } : {}),
+        host: !!this.host(),
+        peers: this.peers(ws).length,
+      });
       send(this.host(), { t: "leave", id: tag.id });
       if (tag.in) this.roster();
     } else if (tag?.role === "host" && !this.host(ws)) {
+      this.log("leave", {
+        role: "host",
+        ...(code !== undefined ? { code } : {}),
+        peers: this.peers().length,
+      });
       for (const p of this.peers()) {
         send(p, { t: "error", code: "no-host" });
         this.admit(p, false, false);
@@ -285,6 +310,13 @@ export class Room extends DurableObject<Env> {
     const tag = ws?.deserializeAttachment() as Tag | null;
     if (tag?.role !== "peer" || !!tag.in === yes) return;
     ws!.serializeAttachment({ ...tag, in: yes });
+    if (yes) {
+      this.log("admit", {
+        ...(tag.kind ? { kind: tag.kind } : {}),
+        host: !!this.host(),
+        peers: this.peers().length,
+      });
+    }
     if (announce) this.roster();
   }
 
