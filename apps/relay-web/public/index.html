@@ -20,236 +20,1144 @@
   if (location.pathname === "/") document.documentElement.className = "home";
   if (window.self !== window.top) {
     document.documentElement.classList.add("embedded");
-    // The embedding page sizes the frame to the player: report on every resize, and when the page asks
-    // (its listener can attach after our first report).
     const report = () => {
       const card = document.getElementById("card");
-      const h = card ? Math.ceil(card.getBoundingClientRect().height + 16) : document.documentElement.scrollHeight;
+      const h = card ? Math.ceil(card.getBoundingClientRect().height + 12) : document.documentElement.scrollHeight;
       parent.postMessage({ relayHeight: h }, "*");
     };
     addEventListener("message", (e) => { if (e.source === parent && e.data === "relayHeight") report(); });
-    addEventListener("DOMContentLoaded", () => new ResizeObserver(report).observe(document.body));
+    addEventListener("DOMContentLoaded", () => {
+      const target = document.getElementById("card") || document.body;
+      new ResizeObserver(report).observe(target);
+      report();
+      document.fonts?.ready?.then(report);
+    });
   }
 </script>
-<!-- The Matari design system (colour roles, shapes, motion, type axes): one source, served by the site. -->
-<link rel="stylesheet" id="ds" href="https://matari-audio.com/m3/tokens.css">
-<script>
-  if (/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) ds.href = `${document.referrer ? new URL(document.referrer).origin : "http://127.0.0.1:4391"}/m3/tokens.css`; // the site's dev server: the embedding page, else its usual port
-  else if (location.hostname.endsWith(".workers.dev")) ds.href = "/m3/tokens.css"; // previews ship a snapshot
-</script>
 <link rel="preload" href="/fonts/GoogleSansFlex.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/GeistMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/MaterialSymbolsRounded-relay.woff2" as="font" type="font/woff2" crossorigin>
 <style>
-@font-face { font-family: "Google Sans Flex"; src: url(/fonts/GoogleSansFlex.woff2) format("woff2"); font-weight: 1 1000; font-stretch: 25% 151%; font-display: swap; }
+@font-face {
+  font-family: "Google Sans Flex";
+  src: url(/fonts/GoogleSansFlex.woff2) format("woff2");
+  font-weight: 1 1000;
+  font-stretch: 25% 151%;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url(/fonts/GeistMono-Regular.woff2) format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
 /* Icon subset: bolt check close content_copy group headphones ios_share key keyboard_arrow_down link lock mic
    mic_off person person_add piano play_arrow stop tag tune visibility visibility_off volume_down volume_off volume_up */
-@font-face { font-family: "Material Symbols Rounded"; src: url(/fonts/MaterialSymbolsRounded-relay.woff2) format("woff2"); font-weight: 500; font-display: block; }
+@font-face {
+  font-family: "Material Symbols Rounded";
+  src: url(/fonts/MaterialSymbolsRounded-relay.woff2) format("woff2");
+  font-weight: 500;
+  font-display: block;
+}
 
-/* Spectrum 2 dark: flat tonal planes (gray-50 #1b1b1b ground, blue-900 #5681ff accent), 0px crisp corners, tonal buttons. */
+/* Native RELAY Spectrum 2 dark language: flat tonal planes (gray-50 #1b1b1b ground, #121212 wells,
+   #303030 tonal controls, blue-900 #5681ff accent), 0px crisp machined corners. */
 :root {
-  --bg: #1b1b1b; --surface: #242424; --raised: #303030; --hover: #3b3b3b; --well: #121212;
-  --hairline: #383838; --ink: #f2f2f2; --dim: #a4a4a9;
-  --accent: #5681ff; --on-accent: #0f1117; --warn: #ffd21a; --clip: #ff5c6c; --on-clip: #14080a;
+  --bg: #1b1b1b;
+  --foot: #171717;
+  --well: #121212;
+  --well-deep: #0e0e0e;
+  --surface: #232323;
+  --raised: #303030;
+  --hover: #3b3b3b;
+  --active-seg: #3a3a3e;
+  --seam: #2e2e32;
+  --hairline: #36363a;
+  --ink: #f2f2f2;
+  --dim: #9c9ca1;
+  --muted: #707076;
+  --accent: #5681ff;
+  --accent-hi: #6b91ff;
+  --on-accent: #0f1117;
+  --web-acc: #27bbc8;
+  --warn: #d89b3c;
+  --clip: #ff5c6c;
+  --on-clip: #14080a;
   --font: "Google Sans Flex", system-ui, -apple-system, sans-serif;
-  --effect: 120ms ease-out;
-  accent-color: var(--accent); caret-color: var(--accent);
+  --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --t: 110ms cubic-bezier(0.2, 0, 0, 1);
+  accent-color: var(--accent);
+  caret-color: var(--accent);
 }
 ::selection { background: var(--accent); color: var(--on-accent); }
 * { box-sizing: border-box; }
-html { background: var(--bg); color: var(--ink); scrollbar-color: var(--hairline) transparent; }
+html {
+  background: #141414;
+  color: var(--ink);
+  scrollbar-color: var(--hairline) transparent;
+}
 .embedded, .embedded body { background: transparent; }
-body { margin: 0; min-height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 16px; color: var(--ink); font: 400 13px/18px var(--font); }
-.embedded body { min-height: 0; padding: 8px; }
+body {
+  margin: 0;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  padding: 20px 16px;
+  color: var(--ink);
+  font: 400 13px/18px var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+.embedded body {
+  min-height: 0;
+  padding: 4px;
+  place-items: start center;
+}
 button, input, select { font: inherit; color: inherit; }
 button { border: 0; background: none; cursor: pointer; padding: 0; }
 [hidden], .home .room-only, html:not(.home) .home-only { display: none !important; }
 a { color: var(--accent); text-underline-offset: 3px; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.ms { font-family: "Material Symbols Rounded"; font-size: 20px; line-height: 1; font-weight: 500; font-variation-settings: "FILL" 1; user-select: none; display: inline-block; }
-.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ms {
+  font-family: "Material Symbols Rounded";
+  font-size: 18px;
+  line-height: 1;
+  font-weight: 500;
+  font-variation-settings: "FILL" 0, "wght" 400;
+  user-select: none;
+  display: inline-block;
+}
+.svg-ic {
+  width: 17px;
+  height: 17px;
+  display: block;
+  flex: none;
+}
 
-/* ---------- the panel: flat Spectrum 2 workspace ---------- */
-#card { width: fit-content; max-width: 100%; display: flex; flex-wrap: wrap; align-items: stretch; gap: 12px; padding: 12px;
-  border-radius: 0; background: var(--bg); border: 1px solid var(--hairline); }
-.side { flex: 1 1 auto; display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 0; }
+/* ---------- Chassis: native RELAY horizontal rack unit ---------- */
+#card {
+  width: min(100%, 660px);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border: 1px solid var(--hairline);
+  border-radius: 0;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.48);
+  transition: width 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+#card:has(.strip:not(.master)) {
+  width: min(100%, 880px);
+}
+.embedded #card {
+  width: 100%;
+  max-width: 880px;
+  box-shadow: none;
+}
 
-.bar { display: flex; align-items: center; gap: 8px; height: 36px; padding-bottom: 8px; border-bottom: 1px solid var(--hairline); }
-.logo { display: inline-flex; align-items: center; gap: 8px; color: var(--ink); font-size: 16px; font-weight: 800; font-stretch: 125%; letter-spacing: .04em; text-decoration: none; }
-#mark { width: 18px; height: 18px; overflow: visible; color: var(--accent); }
-#mark path { fill: none; stroke: currentColor; stroke-width: 13; stroke-linecap: square; stroke-linejoin: miter; }
-.live #mark .c { animation: ripple 1.8s ease-out infinite; } .live #mark .c2 { animation-delay: .14s; }
-@keyframes ripple { 30% { transform: translateX(9px); opacity: .5; } 60%, 100% { transform: none; opacity: 1; } }
-#lamp { margin-left: auto; width: 24px; height: 24px; display: grid; place-items: center; }
-#lamp i { width: 10px; height: 10px; border-radius: 999px; background: var(--dim); transition: background-color var(--effect), scale 70ms linear; }
-#lamp.warn i { background: var(--warn); animation: pulse 1.2s ease-in-out infinite alternate; }
-#lamp.ok i { background: var(--accent); scale: calc(.9 + var(--lv, 0) * .35); }
-#lamp.bad i { background: var(--clip); }
-@keyframes pulse { from { opacity: .45; } to { opacity: 1; } }
+/* ---------- Top Bar: MA | RELAY · Off | Live · Mic ··· More · Settings ---------- */
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 50px;
+  padding: 9px 14px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--seam);
+}
+.bar-start {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.bar-end {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
 
-/* Fields: recessed Well containers matching the plugin. */
-.tf { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 4px 0 12px; border-radius: 0;
-  background: var(--well); border: 1px solid transparent; transition: border-color var(--effect); }
-.tf:focus-within { border-color: var(--accent); }
-.tf > .ms { font-size: 18px; color: var(--dim); }
-.tf label { flex: 1; min-width: 0; display: grid; padding-block: 4px; }
-.tf small { font-size: 11px; line-height: 14px; color: var(--dim); }
-.tf:focus-within small { color: var(--accent); }
-.tf input, .tf select { width: 100%; min-width: 12ch; padding: 0; border: 0; background: none; outline: none; font-size: 14px; line-height: 20px; appearance: none; text-overflow: ellipsis; }
-.tf input::placeholder { color: var(--dim); }
-.tf select option { background: var(--surface); color: var(--ink); }
-#room { font-weight: 500; font-variant-numeric: tabular-nums; }
+/* Official MA | RELAY wordmark (matches morf_kit_shell::matari::wordmark) */
+.logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--ink);
+  text-decoration: none;
+  padding: 2px 2px 2px 0;
+  flex: none;
+}
+.logo:hover .word { color: #ffffff; }
+.logo .ma {
+  height: 15px;
+  width: auto;
+  display: block;
+}
+.logo .sep {
+  width: 1px;
+  height: 15px;
+  background: #48484d;
+  flex: none;
+}
+.logo .word {
+  font-family: var(--font);
+  font-size: 16.5px;
+  line-height: 1;
+  font-weight: 900;
+  font-stretch: 145%;
+  font-variation-settings: "opsz" 144, "wght" 900, "wdth" 145;
+  letter-spacing: 0.03em;
+  color: var(--ink);
+}
 
-.meta { display: flex; gap: 0 6px; overflow: hidden; white-space: nowrap; padding: 0 2px; color: var(--dim); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; }
-.meta > :not(:first-child):not(#status:empty + *)::before { content: "·"; margin-right: 6px; }
-#status:empty, .meta:not(:has(> :not([hidden], :empty))) { display: none; }
-#status { color: var(--ink); font-weight: 500; }
-.live #status { color: var(--accent); }
+/* Segmented Off | Live (Listen / Join) switch matching native RELAY's neutral switch */
+#listen {
+  display: inline-flex;
+  align-items: stretch;
+  height: 32px;
+  padding: 2px;
+  background: var(--surface);
+  border: 1px solid #2d2d31;
+  border-radius: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+  flex: none;
+}
+#listen .seg {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 11px;
+  min-width: 44px;
+  transition: background-color var(--t), color var(--t);
+}
+#listen .seg-off {
+  color: var(--dim);
+  background: var(--active-seg);
+}
+#listen .seg-on {
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 700;
+  min-width: 68px;
+}
+#listen .seg-on .dot-live {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  display: none;
+}
+#listen .seg-on .play-tri {
+  width: 0;
+  height: 0;
+  border-style: solid;
+  border-width: 4px 0 4px 6.5px;
+  border-color: transparent transparent transparent currentColor;
+}
+#listen:hover:not([aria-pressed="true"]) .seg-on {
+  background: var(--accent-hi);
+}
+/* Active / Live state: exact native RELAY calm neutral Off | Live */
+#listen[aria-pressed="true"] .seg-off {
+  background: transparent;
+  color: var(--muted);
+}
+#listen[aria-pressed="true"] .seg-on {
+  background: var(--active-seg);
+  color: var(--ink);
+  font-weight: 600;
+}
+#listen[aria-pressed="true"] .seg-on .play-tri { display: none; }
+#listen[aria-pressed="true"] .seg-on .dot-live {
+  display: inline-block;
+  background: var(--warn);
+}
+.live #listen[aria-pressed="true"] .seg-on .dot-live {
+  background: var(--accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+#listen[aria-pressed="true"]:hover .seg-off {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--clip) 24%, var(--surface));
+}
 
-/* Actions: solid tonal Spectrum 2 buttons, 0px crisp corners, no hollow plates. */
-.actions { display: flex; align-items: center; gap: 4px; margin-top: auto; }
-.actions > button { height: 40px; border-radius: 0; transition: background-color var(--effect), color var(--effect); }
-#listen { flex: 1; padding: 0 20px; border-radius: 0; background: var(--accent); color: var(--on-accent);
-  display: inline-flex; align-items: center; justify-content: center; gap: 8px; font-size: 14px; font-weight: 600; }
-#listen:hover { filter: brightness(1.08); }
-#listen[aria-pressed="true"] { background: var(--clip); color: var(--on-clip); }
-#listen .ms { font-size: 20px; }
-#listen .stop, #listen[aria-pressed="true"] .go { display: none; } #listen[aria-pressed="true"] .stop { display: inline-block; }
-.ib { position: relative; flex: none; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 0; background: var(--raised); color: var(--ink); transition: background-color var(--effect), color var(--effect); }
-.ib:hover { background: var(--hover); }
-.ib[aria-expanded="true"], .ib[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+/* Solid tonal square buttons (32x32, exact Spectrum 2 Variant::Soft) */
+.ib {
+  position: relative;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 0;
+  background: var(--raised);
+  color: var(--ink);
+  transition: background-color var(--t), color var(--t);
+}
+.ib:hover:not(:disabled) { background: var(--hover); }
+.ib[aria-expanded="true"],
+.ib[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
 .ib .ms { font-size: 18px; }
-.actions .ib { width: 40px; height: 40px; border-radius: 0; background: var(--raised); color: var(--ink); }
-.actions .ib:hover { background: var(--hover); }
-.actions .ib[aria-pressed="true"], .actions .ib[aria-expanded="true"] { background: var(--accent); color: var(--on-accent); }
-.anchor { position: relative; }
-.menu { position: absolute; right: 0; bottom: 44px; z-index: 5; min-width: 190px; padding: 4px 0; border-radius: 0; background: var(--surface); color: var(--ink); border: 1px solid var(--hairline); }
-.menu button { display: flex; align-items: center; gap: 10px; width: 100%; height: 36px; padding: 0 12px; text-align: start; }
-.menu button:hover, .menu button:focus-visible { background: var(--raised); outline: none; }
-.menu .ms { font-size: 18px; color: var(--dim); }
+
 #mic { overflow: hidden; }
-#mic::before { content: ""; position: absolute; inset: 0; background: var(--accent); opacity: .28; transform: scaleY(var(--lvl, 0)); transform-origin: bottom; }
-#mic .ms { position: relative; }
-#mic.asking { animation: ask 1s ease-in-out infinite alternate; }
+#mic::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: #ffffff;
+  opacity: 0.22;
+  transform: scaleY(var(--lvl, 0));
+  transform-origin: bottom;
+  pointer-events: none;
+}
+#mic .ms, #mic .svg-ic { position: relative; }
+#mic.asking { animation: ask 900ms ease-in-out infinite alternate; }
 @keyframes ask { to { background: var(--hover); } }
 #mic.denied { background: var(--clip); color: var(--on-clip); }
-#mic:disabled { cursor: not-allowed; opacity: .38; }
-#settings { display: grid; gap: 8px; }
-#detail, #rtc-help { margin: 0; padding: 8px 10px; border-radius: 0; background: var(--surface); font-size: 12px; line-height: 17px; overflow-wrap: anywhere; }
-#detail.bad { background: color-mix(in srgb, var(--clip) 22%, var(--surface)); color: var(--ink); }
-.about { margin: 0 2px; color: var(--dim); font-size: 12px; line-height: 16px; }
-.toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 48px; padding: 8px 12px; border-radius: 0; text-align: start;
-  background: var(--well); border: 1px solid transparent; transition: border-color var(--effect), background-color var(--effect); }
-.toggle:hover { background: var(--surface); }
-.toggle[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--surface)); }
-.toggle b { display: block; font-size: 13px; font-weight: 500; line-height: 17px; color: var(--ink); }
-.toggle small { display: block; font-size: 11px; line-height: 15px; color: var(--dim); }
-.toggle .pill { flex: none; padding: 3px 8px; border-radius: 0; font-size: 11px; font-weight: 600; background: var(--raised); color: var(--ink); }
-.toggle[aria-pressed="true"] .pill { background: var(--accent); color: var(--on-accent); }
+#mic:disabled { cursor: not-allowed; opacity: 0.36; }
 
-/* ---------- strips: recessed Spectrum 2 mixer bay ---------- */
-#mixer { flex: 0 1 auto; display: flex; min-width: 0; padding: 6px; border-radius: 0; background: var(--well); }
-#strips { display: flex; gap: 6px; max-width: 100%; overflow-x: auto; scroll-snap-type: x proximity; overscroll-behavior-x: contain; }
-.strip { --acc: var(--accent); --on-acc: var(--on-accent); --meter-acc: #5681ff; --bg: var(--surface);
-  scroll-snap-align: start; flex: none; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 10px 8px 8px; border-radius: 0;
-  background: var(--bg); transition: opacity var(--effect); }
-.strip.web { --acc: #27bbc8; --on-acc: #0b1416; --meter-acc: #27bbc8; }
-.strip.master { --bg: var(--surface); }
-.strip.off { opacity: .5; }
-.av { position: relative; isolation: isolate; width: 32px; height: 32px; display: grid; place-items: center; color: var(--on-acc); font-weight: 600; font-size: 13px; background: var(--acc); }
-.strip.master .av { background: var(--raised); color: var(--ink); }
-.av .ms { font-size: 18px; }
-.who { width: 7ch; text-align: center; }
-.who b { display: block; font-size: 12px; line-height: 16px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.who small { display: block; font-size: 11px; line-height: 14px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Stereo meter and fader on one track (-60…+12 dB), sharp square data edges. */
-.fader { position: relative; flex: 1; min-height: 9rem; width: 30px; display: flex; gap: 2px; touch-action: none; margin-bottom: 18px; }
-.ch { position: relative; flex: 1; overflow: hidden; background: var(--well); border-radius: 0; }
-.ch .lo, .ch .hi { position: absolute; inset: 0; pointer-events: none;
-  background: linear-gradient(to top, var(--meter-acc) 0 58%, var(--warn) 75%, var(--clip) 83%); }
-.ch .lo { clip-path: inset(calc((1 - min(var(--lv, 0), var(--g))) * 100%) 0 0 0); }
-.ch .hi { clip-path: inset(calc((1 - max(var(--lv, 0), var(--g))) * 100%) 0 calc(var(--g) * 100%) 0); opacity: .38; }
-.ch .hold { position: absolute; inset-inline: 0; bottom: calc(var(--hold, 0) * 100%); height: 2px; background: var(--ink); opacity: .88; }
-.fader .hd { position: absolute; left: -4px; right: -4px; bottom: calc(var(--g) * 100% - 2px); height: 4px; border-radius: 0; background: var(--ink);
-  box-shadow: 0 0 0 1px var(--well); pointer-events: none; transition: left var(--effect), right var(--effect); }
-.fader:has(input:active) .hd { left: -1px; right: -1px; }
+.anchor { position: relative; }
+.menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 20;
+  min-width: 176px;
+  padding: 4px 0;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--hairline);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+}
+.menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: 34px;
+  padding: 0 12px;
+  text-align: start;
+  font-size: 12.5px;
+}
+.menu button:hover,
+.menu button:focus-visible {
+  background: var(--raised);
+  outline: none;
+}
+.menu .ms { font-size: 17px; color: var(--dim); }
+
+/* ---------- Stage: Two-column hardware console ---------- */
+.stage {
+  display: flex;
+  align-items: stretch;
+  gap: 14px;
+  padding: 14px 14px 12px;
+  min-width: 0;
+}
+.side {
+  flex: 1 1 280px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+/* Single-row recessed hardware fields (#121212 well, matching native RELAY's 3-row stack) */
+.tf {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 36px;
+  padding: 0 3px 0 10px;
+  background: var(--well);
+  border: 1px solid #242428;
+  border-radius: 0;
+  transition: border-color var(--t), background-color var(--t);
+}
+.tf:hover { border-color: #323238; }
+.tf:focus-within { border-color: var(--accent); background: #0f0f11; }
+.tf > .ms,
+.tf > .svg-ic {
+  color: var(--dim);
+  flex: none;
+  font-size: 17px;
+  width: 17px;
+  height: 17px;
+}
+.tf:focus-within > .ms,
+.tf:focus-within > .svg-ic { color: var(--ink); }
+.tf label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  height: 100%;
+}
+.tf small {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.tf input,
+.tf select {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  outline: none;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink);
+  appearance: none;
+  text-overflow: ellipsis;
+}
+.tf input::placeholder { color: var(--muted); }
+.tf select option { background: var(--surface); color: var(--ink); }
+#room {
+  font-family: var(--mono);
+  font-size: 13px;
+  letter-spacing: -0.01em;
+}
+#pw[type="password"]:not(:placeholder-shown) {
+  font-family: var(--mono);
+  letter-spacing: 0.14em;
+}
+.tf .ib {
+  width: 28px;
+  height: 28px;
+  background: transparent;
+  color: var(--dim);
+}
+.tf .ib:hover { background: var(--raised); color: var(--ink); }
+.tf .ib[aria-pressed="true"] { background: var(--raised); color: var(--ink); }
+#copy {
+  background: var(--raised);
+  color: var(--ink);
+}
+#copy:hover { background: var(--hover); }
+
+/* Collapsible Settings drawer (Studio audio toggle + Mic picker) */
+#settings {
+  display: grid;
+  gap: 7px;
+}
+.toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 5px 5px 5px 10px;
+  text-align: start;
+  background: var(--well);
+  border: 1px solid #242428;
+  border-radius: 0;
+  transition: border-color var(--t), background-color var(--t);
+}
+.toggle:hover { border-color: #38383f; background: #161618; }
+.toggle[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--accent) 70%, #242428);
+  background: color-mix(in srgb, var(--accent) 9%, var(--well));
+}
+.toggle .t-copy {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.toggle b {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.toggle small {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.toggle .pill {
+  flex: none;
+  height: 24px;
+  min-width: 54px;
+  padding: 0 8px;
+  display: inline-grid;
+  place-items: center;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  background: var(--raised);
+  color: var(--dim);
+  transition: background-color var(--t), color var(--t);
+}
+.toggle[aria-pressed="true"] .pill {
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+
+/* Listening-only peers strip */
+#who {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+#who li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 7px 0 2px;
+  background: var(--surface);
+  border: 1px solid #2b2b30;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--dim);
+}
+#who li.me { color: var(--ink); }
+#who li i {
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  background: var(--raised);
+  color: var(--ink);
+  font-style: normal;
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+#detail, #rtc-help {
+  margin: 0;
+  padding: 7px 10px;
+  background: var(--surface);
+  border-left: 2px solid var(--accent);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+#detail.bad {
+  background: color-mix(in srgb, var(--clip) 15%, var(--surface));
+  border-left-color: var(--clip);
+}
+
+/* Native bottom status row (matches relay-share-2026-12.png bottom bar) */
+.status-row {
+  margin-top: auto;
+  padding-top: 6px;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.status-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+#lamp {
+  width: 10px;
+  height: 10px;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+#lamp i {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #55555b;
+  transition: background-color var(--t), scale 70ms linear;
+}
+#lamp.warn i { background: var(--warn); animation: pulse 1.2s ease-in-out infinite alternate; }
+#lamp.ok i {
+  background: var(--accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 55%, transparent);
+  scale: calc(0.92 + var(--lv, 0) * 0.28);
+}
+#lamp.bad i { background: var(--clip); }
+@keyframes pulse { from { opacity: 0.45; } to { opacity: 1; } }
+
+#status {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+#status:empty::before {
+  content: "Off";
+  color: var(--dim);
+  font-weight: 500;
+}
+#count {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+#count:not([hidden])::before {
+  content: "·";
+  margin-right: 7px;
+  color: var(--muted);
+}
+
+.status-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+#chips, #locked {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  background: var(--surface);
+  border: 1px solid #2c2c30;
+  color: var(--dim);
+  font-size: 11px;
+}
+#kbps {
+  color: var(--dim);
+  white-space: nowrap;
+}
+.about {
+  margin: 0;
+  font-family: var(--font);
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.about a {
+  color: var(--dim);
+  text-decoration: none;
+  transition: color var(--t);
+}
+.about a:hover { color: var(--ink); }
+
+/* ---------- Right Mixer & Native OUT Meter Bay ---------- */
+#mixer {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  padding-left: 12px;
+  border-left: 1px solid var(--seam);
+}
+#strips {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+/* Channel strips: peer strips on left (order:1), Master OUT anchored on right (order:2) */
+.strip {
+  --acc: var(--accent);
+  --on-acc: var(--on-accent);
+  --meter-acc: #5681ff;
+  order: 1;
+  scroll-snap-align: start;
+  flex: none;
+  width: 66px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 5px 4px;
+  background: var(--surface);
+  border-top: 2px solid var(--acc);
+  transition: opacity var(--t);
+}
+.strip.web {
+  --acc: var(--web-acc);
+  --meter-acc: var(--web-acc);
+}
+.strip.master {
+  order: 2;
+  width: auto;
+  padding: 4px 0 4px 2px;
+  background: transparent;
+  border-top: 0;
+  align-items: flex-end;
+}
+#strips:has(.strip:not(.master)) .strip.master {
+  padding-left: 10px;
+  margin-left: 4px;
+  border-left: 1px solid var(--seam);
+}
+
+/* Strip top header: label + live mono dB readout (matches native RELAY OUT / 0.2) */
+.strip-head {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  min-height: 30px;
+}
+.strip.master .strip-head {
+  width: 44px;
+  align-items: center;
+}
+.strip-title {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+.av {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--acc);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+}
+.av .ms { font-size: 13px; color: var(--acc); }
+.strip.master .av { display: none; }
+
+.who {
+  min-width: 0;
+  text-align: center;
+}
+.who b {
+  display: block;
+  font-size: 10.5px;
+  line-height: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 44px;
+}
+.who small { display: none; }
+.master-tag {
+  font-size: 10px;
+  line-height: 13px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+  text-transform: uppercase;
+}
+.strip output {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.strip output.hot { color: var(--clip); }
+.strip.off output { color: var(--muted); }
+
+/* Meter well + dB scale column (native RELAY 0 / -12 / -24 / -48 ticks) */
+.meter-row {
+  flex: 1;
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-height: 108px;
+}
+.scale {
+  position: relative;
+  width: 24px;
+  flex: none;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  line-height: 1;
+  color: var(--muted);
+  user-select: none;
+  pointer-events: none;
+}
+.scale span {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+  font-variant-numeric: tabular-nums;
+}
+/* Exact positions for -60..+12 dB (span = 72 dB) */
+.scale .t0   { top: 16.67%; color: var(--dim); }
+.scale .t12  { top: 33.33%; }
+.scale .t24  { top: 50.00%; }
+.scale .t48  { top: 83.33%; }
+
+/* Stereo meter + fader on one track (-60..+12 dB), sharp Spectrum 2 geometry */
+.fader {
+  position: relative;
+  flex: 1;
+  min-height: 108px;
+  width: 34px;
+  display: flex;
+  gap: 2px;
+  touch-action: none;
+}
+.strip.master .fader { width: 44px; gap: 2px; }
+/* Subtle 0 dB unity line across meter well */
+.fader::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 83.33%;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.14);
+  z-index: 0;
+  pointer-events: none;
+}
+.ch {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+  background: var(--well-deep);
+  border-radius: 0;
+}
+.ch .lo, .ch .hi {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    to top,
+    var(--meter-acc) 0% 66%,
+    var(--warn) 78%,
+    var(--clip) 85% 100%
+  );
+  transition: filter var(--t);
+}
+.ch .lo {
+  clip-path: inset(calc((1 - min(var(--lv, 0), var(--g))) * 100%) 0 0 0);
+}
+.ch .hi {
+  clip-path: inset(calc((1 - max(var(--lv, 0), var(--g))) * 100%) 0 calc(var(--g) * 100%) 0);
+  opacity: 0.42;
+}
+.ch .hold {
+  position: absolute;
+  inset-inline: 0;
+  bottom: calc(var(--hold, 0) * 100%);
+  height: 2px;
+  background: var(--ink);
+  opacity: 0.9;
+}
+/* Muted / solo-dimmed meters turn neutral gray just like native RELAY (relay-join-2026-12.png) */
+.strip.off .ch .lo,
+.strip.off .ch .hi {
+  filter: saturate(0) brightness(0.72);
+}
+.strip.off .ch .hold { opacity: 0.4; }
+.strip.off .fader .hd { background: #8e8e94; }
+
+/* Square machined white fader handle (native RELAY FaderStyle::square) */
+.fader .hd {
+  position: absolute;
+  left: -2px;
+  right: -2px;
+  bottom: calc(var(--g) * 100% - 3px);
+  height: 6px;
+  border-radius: 0;
+  background: #f5f5f7;
+  box-shadow: 0 0 0 1px #121212;
+  pointer-events: none;
+  transition: background-color var(--t), left var(--t), right var(--t);
+}
+.fader:has(input:hover) .hd { background: #ffffff; }
+.fader:has(input:active) .hd { left: 0; right: 0; background: #ffffff; }
 .fader:has(input:focus-visible) .hd { outline: 2px solid var(--accent); outline-offset: 2px; }
-.fader input { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ns-resize; writing-mode: vertical-lr; direction: rtl; }
-.fader output { position: absolute; top: calc(100% + 4px); left: 50%; translate: -50% 0; font-size: 11px; line-height: 14px; font-weight: 500;
-  color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; pointer-events: none; }
-.fader:has(input:active) output, .fader:has(input:focus-visible) output { color: var(--ink); }
-.grp { display: flex; gap: 2px; }
-.grp button { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 0; background: var(--raised); color: var(--ink); transition: background-color var(--effect), color var(--effect); }
+.fader input {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: ns-resize;
+  writing-mode: vertical-lr;
+  direction: rtl;
+}
+
+/* Flush tonal Mute / Solo buttons at bottom of each strip */
+.grp {
+  display: flex;
+  gap: 2px;
+  width: 100%;
+  justify-content: center;
+}
+.strip.master .grp { width: 44px; }
+.grp button {
+  flex: 1;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: 0;
+  background: var(--raised);
+  color: var(--ink);
+  transition: background-color var(--t), color var(--t);
+}
+.strip.master .grp button { height: 28px; }
 .grp button:hover { background: var(--hover); }
-.grp .mute[aria-pressed="true"] { background: var(--clip); color: var(--on-clip); }
-.grp .solo[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
-.grp .ms { font-size: 16px; }
-#who { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; list-style: none; }
-#who li { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px 0 2px; border-radius: 0; background: var(--surface); font-size: 12px; font-weight: 500; }
-#who li i { width: 20px; height: 20px; display: grid; place-items: center; border-radius: 0; background: var(--raised); color: var(--ink); font-style: normal; font-weight: 600; font-size: 11px; }
+.grp .mute[aria-pressed="true"] {
+  background: var(--clip);
+  color: var(--on-clip);
+}
+.grp .solo[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.grp .ms { font-size: 15px; }
+.grp .solo-lbl {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* ---------- Docked Footer Info Strip (native RELAY info_strip) ---------- */
+.foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 24px;
+  padding: 4px 14px;
+  background: var(--foot);
+  border-top: 1px solid var(--seam);
+  font-size: 11px;
+  color: var(--muted);
+}
+.foot .hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.foot .proto {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+  flex: none;
+}
+
+/* ---------- Mobile & narrow embeds ---------- */
+@media (max-width: 620px) {
+  body { padding: 10px 8px; }
+  .bar { padding: 8px 10px; gap: 6px; min-height: 46px; }
+  .bar-start { gap: 6px; flex-wrap: nowrap; }
+  .logo { gap: 6px; }
+  .logo .ma { height: 13px; }
+  .logo .sep { height: 13px; }
+  .logo .word { font-size: 13.5px; }
+  #listen { height: 30px; font-size: 12px; }
+  #listen .seg { padding: 0 8px; min-width: 34px; }
+  #listen .seg-on { min-width: 56px; }
+  .bar .ib { width: 30px; height: 30px; }
+  .stage {
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px 10px 10px;
+  }
+  .side { flex: none; }
+  #mixer {
+    padding-left: 0;
+    padding-top: 10px;
+    border-left: 0;
+    border-top: 1px solid var(--seam);
+  }
+  #strips { width: 100%; padding-bottom: 2px; gap: 4px; }
+  .strip { width: 60px; }
+  .strip.master { width: auto; margin-left: 0; }
+  .meter-row, .fader { min-height: 116px; }
+  .foot { padding: 4px 10px; }
+  .foot .proto { display: none; }
+}
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+  *, *::before, *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
   #lamp.ok i { scale: 1; }
 }
 </style>
 </head>
 <body>
 <main id="card">
-  <form id="form" class="side" autocomplete="off">
-    <header class="bar">
-      <a class="logo" href="https://matari-audio.com/relay" target="_top"><svg id="mark" viewBox="0 0 100 100" aria-hidden="true"><circle cx="24" cy="50" r="9" fill="currentColor"/><path class="c" d="M42 26L56 50L42 74"/><path class="c c2" d="M66 26L80 50L66 74"/></svg>RELAY</a>
-      <span id="lamp" aria-hidden="true"><i></i></span>
-    </header>
-    <div class="tf"><span class="ms">tag</span><label><small>Room</small><input id="room" spellcheck="false" placeholder="From the plugin" enterkeyhint="go"></label>
-      <button type="button" class="ib room-only" id="copy" aria-label="Copy invite link" title="Copy invite link"><span class="ms">link</span></button></div>
-    <div class="tf"><span class="ms">lock</span><label><small>Password</small><input id="pw" type="password" autocomplete="off" placeholder="If the room has one"></label>
-      <button type="button" class="ib" id="eye" aria-label="Show password" aria-pressed="false"><span class="ms" id="slash">visibility</span></button></div>
-    <div class="tf"><span class="ms">person</span><label><small>Your name</small><input id="name" autocomplete="nickname" maxlength="24" placeholder="Shown to the room"></label></div>
-    <section id="settings" aria-label="More settings" hidden>
-      <div class="tf" id="input" hidden><span class="ms">mic</span><label><small>Microphone</small><select id="device"></select></label></div>
-      <button type="button" class="toggle" id="studio" aria-pressed="false" title="Studio mode: 15 ms jitter target, stereo 256 kbps mic, disables browser AEC/NS/AGC (use headphones)">
-        <span><b>Studio audio (headphones)</b><small>Stereo 256 kbps · 15 ms buffer · raw sound</small></span>
-        <span class="pill" id="studio-state">Voice</span>
+  <header class="bar">
+    <div class="bar-start">
+      <a class="logo" href="https://matari-audio.com/relay" target="_top" aria-label="RELAY by Matari Audio">
+        <svg class="ma" viewBox="3.62 0 176.88 100" fill="none" aria-hidden="true">
+          <path fill="currentColor" d="M 8.12 100 A 4.5 4.5 0 0 1 4.30 93.11 L 61.18 2.11 A 4.5 4.5 0 0 1 64.99 0 L 73.00 0 A 4.5 4.5 0 0 1 77.50 4.50 L 77.50 50.00 L 107.43 2.11 A 4.5 4.5 0 0 1 111.24 0 L 119.25 0 A 4.5 4.5 0 0 1 123.75 4.50 L 123.75 28.00 L 103.00 61.20 L 103.00 46.00 L 70.57 97.89 A 4.5 4.5 0 0 1 66.76 100 L 59.00 100 A 4.5 4.5 0 0 1 54.50 95.50 L 54.50 49.60 L 24.32 97.89 A 4.5 4.5 0 0 1 20.51 100 Z"/>
+          <path fill="currentColor" fill-rule="evenodd" d="M 98.12 100 A 4.5 4.5 0 0 1 94.30 93.11 L 151.18 2.11 A 4.5 4.5 0 0 1 154.99 0 L 176.00 0 A 4.5 4.5 0 0 1 180.50 4.50 L 180.50 95.50 A 4.5 4.5 0 0 1 176.00 100 L 162.96 100 A 4.5 4.5 0 0 1 159.78 98.68 L 131.50 70.40 L 114.32 97.89 A 4.5 4.5 0 0 1 110.51 100 Z M 161.00 23.20 L 131.50 70.40 L 161.00 70.40 Z"/>
+        </svg>
+        <span class="sep" aria-hidden="true"></span>
+        <span class="word">RELAY</span>
+      </a>
+      <button type="submit" form="form" id="listen" aria-pressed="false">
+        <span class="seg seg-off">Off</span>
+        <span class="seg seg-on"><span class="play-tri" aria-hidden="true"></span><span class="dot-live" aria-hidden="true"></span><span id="label">Listen</span></span>
       </button>
-    </section>
-    <div class="meta"><span id="status" role="status" aria-live="polite"></span><span id="kbps" title="Incoming audio bitrate" hidden></span><span id="chips" hidden><span id="route"></span></span><span id="locked" hidden>Password</span><span id="count" hidden></span></div>
-    <ul id="who" class="room-only" aria-label="Listening"></ul>
-    <p id="detail" role="status" aria-live="polite" hidden></p>
-    <p class="about home-only"><a href="https://matari-audio.com/relay" target="_top">Get the plugin</a></p>
-    <p id="rtc-help" role="status" aria-live="polite" hidden>In Firefox or Zen, open <code>about:config</code> and check that <code>media.peerconnection.enabled</code> is true. WebRTC can reveal network addresses to other peers. <a href="https://support.mozilla.org/en-US/kb/about-config-editor-firefox">About advanced settings</a></p>
-    <div class="actions">
-      <button id="listen" aria-pressed="false"><span class="ms f go">play_arrow</span><span class="ms f stop">stop</span><span id="label">Listen</span></button>
       <button type="button" class="ib" id="mic" aria-pressed="false" aria-label="Talk: send your mic to the room"><span class="ms">mic</span></button>
-      <button type="button" class="ib room-only" id="tune" aria-expanded="false" aria-controls="settings" aria-label="Audio settings and microphone"><span class="ms">tune</span></button>
+    </div>
+
+    <div class="bar-end">
       <div class="anchor room-only">
-        <button type="button" class="ib" id="more" aria-label="More" aria-expanded="false" aria-haspopup="menu" aria-controls="menu"><span class="ms">keyboard_arrow_down</span></button>
+        <button type="button" class="ib" id="more" aria-label="More room actions" aria-expanded="false" aria-haspopup="menu" aria-controls="menu" title="More"><span class="ms">keyboard_arrow_down</span></button>
         <div class="menu" id="menu" role="menu" hidden>
           <button type="button" role="menuitem" id="copy-pw"><span class="ms">key</span>Copy password</button>
           <button type="button" role="menuitem" id="share"><span class="ms">ios_share</span>Share…</button>
         </div>
       </div>
+      <button type="button" class="ib room-only" id="tune" aria-expanded="false" aria-controls="settings" aria-label="Audio settings and microphone" title="Settings">
+        <svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+          <circle cx="12" cy="12" r="3.2"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-2 2-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21h-2.8v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06-2-2 .06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3v-2.8h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06 2-2 .06.06a1.65 1.65 0 0 0 1.82.33H8.4a1.65 1.65 0 0 0 1-1.51V3h2.8v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06 2 2-.06.06a1.65 1.65 0 0 0-.33 1.82v.3a1.65 1.65 0 0 0 1.51 1H21v2.8h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+        </svg>
+      </button>
     </div>
-  </form>
+  </header>
 
-  <section id="mixer" aria-label="Mixer">
-    <div id="strips">
-      <div class="strip master" id="master">
-        <div class="av" aria-hidden="true"><span class="ms f">headphones</span></div>
-        <div class="fader"><span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span><span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span><span class="hd"></span><output id="gain"></output>
-          <input id="vol" type="range" min="-60" max="12" step="0.5" value="0" aria-label="Output volume"></div>
-        <div class="grp"><button type="button" class="mute" id="mute-all" aria-pressed="false" aria-label="Mute output"><span class="ms">volume_off</span></button></div>
+  <div class="stage">
+    <form id="form" class="side" autocomplete="off">
+      <div class="tf">
+        <svg class="svg-ic" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="6" height="6"/><rect x="11.5" y="2.5" width="6" height="6"/>
+          <rect x="2.5" y="11.5" width="6" height="6"/><rect x="11.5" y="11.5" width="6" height="6"/>
+        </svg>
+        <label><small>Room</small><input id="room" spellcheck="false" placeholder="Room name from plugin" enterkeyhint="go"></label>
+        <button type="button" class="ib room-only" id="copy" aria-label="Copy invite link" title="Copy invite link"><span class="ms">content_copy</span></button>
       </div>
-    </div>
-  </section>
+
+      <div class="tf">
+        <span class="ms" aria-hidden="true">lock</span>
+        <label><small>Password</small><input id="pw" type="password" autocomplete="off" placeholder="Password (optional)"></label>
+        <button type="button" class="ib" id="eye" aria-label="Show password" aria-pressed="false" title="Show password"><span class="ms" id="slash">visibility</span></button>
+      </div>
+
+      <div class="tf">
+        <span class="ms" aria-hidden="true">person</span>
+        <label><small>Your name</small><input id="name" autocomplete="nickname" maxlength="24" placeholder="Your name (shown to room)"></label>
+      </div>
+
+      <section id="settings" aria-label="Audio settings" hidden>
+        <div class="tf" id="input" hidden>
+          <span class="ms" aria-hidden="true">mic</span>
+          <label><small>Microphone</small><select id="device"></select></label>
+        </div>
+        <button type="button" class="toggle" id="studio" aria-pressed="false" title="Studio mode: 15 ms jitter target, stereo 256 kbps mic, disables browser AEC/NS/AGC (use headphones)">
+          <span class="t-copy"><b>Studio audio</b><small>15 ms · 256k stereo · headphones</small></span>
+          <span class="pill" id="studio-state">Voice</span>
+        </button>
+      </section>
+
+      <ul id="who" class="room-only" aria-label="Listening"></ul>
+      <p id="detail" role="status" aria-live="polite" hidden></p>
+      <p id="rtc-help" role="status" aria-live="polite" hidden>In Firefox or Zen, open <code>about:config</code> and check that <code>media.peerconnection.enabled</code> is true. WebRTC can reveal network addresses to other peers. <a href="https://support.mozilla.org/en-US/kb/about-config-editor-firefox">About advanced settings</a></p>
+
+      <div class="status-row">
+        <div class="status-left">
+          <span id="lamp" aria-hidden="true"><i></i></span>
+          <span id="status" role="status" aria-live="polite"></span>
+          <span id="count" hidden></span>
+        </div>
+        <div class="status-right">
+          <span id="kbps" title="Incoming audio bitrate" hidden></span>
+          <span id="chips" hidden><span id="route"></span></span>
+          <span id="locked" hidden>Locked</span>
+          <p class="about home-only"><a href="https://matari-audio.com/relay" target="_top">Get the plugin ↗</a></p>
+        </div>
+      </div>
+    </form>
+
+    <section id="mixer" aria-label="Mixer">
+      <div id="strips">
+        <div class="strip master" id="master">
+          <div class="av" aria-hidden="true"></div>
+          <div class="strip-head">
+            <span class="master-tag">OUT</span>
+            <output id="gain"></output>
+          </div>
+          <div class="meter-row">
+            <div class="scale" aria-hidden="true">
+              <span class="t0">0</span>
+              <span class="t12">-12</span>
+              <span class="t24">-24</span>
+              <span class="t48">-48</span>
+            </div>
+            <div class="fader">
+              <span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span>
+              <span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span>
+              <span class="hd"></span>
+              <input id="vol" type="range" min="-60" max="12" step="0.5" value="0" aria-label="Output volume">
+            </div>
+          </div>
+          <div class="grp">
+            <button type="button" class="mute" id="mute-all" aria-pressed="false" aria-label="Mute output" title="Mute output"><span class="ms">volume_up</span></button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <footer class="foot">
+    <span class="hint">Double-click any fader for 0 dB · PageUp / PageDown ±6 dB</span>
+    <span class="proto">P2P WebRTC</span>
+  </footer>
 </main>
 
 <template id="strip-tpl">
   <div class="strip">
-    <div class="av" aria-hidden="true"></div>
-    <div class="who"><b></b><small></small></div>
-    <div class="fader"><span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span><span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span><span class="hd"></span><output></output>
-      <input type="range" min="-60" max="12" step="0.5" value="0"></div>
-    <div class="grp"><button type="button" class="mute" aria-pressed="false"><span class="ms">volume_off</span></button><button type="button" class="solo" aria-pressed="false"><span class="ms">headphones</span></button></div>
+    <div class="strip-head">
+      <div class="strip-title">
+        <div class="av" aria-hidden="true"></div>
+        <div class="who"><b></b><small></small></div>
+      </div>
+      <output></output>
+    </div>
+    <div class="meter-row">
+      <div class="fader">
+        <span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span>
+        <span class="ch"><i class="lo"></i><i class="hi"></i><i class="hold"></i></span>
+        <span class="hd"></span>
+        <input type="range" min="-60" max="12" step="0.5" value="0">
+      </div>
+    </div>
+    <div class="grp">
+      <button type="button" class="mute" aria-pressed="false" title="Mute"><span class="ms">volume_off</span></button>
+      <button type="button" class="solo" aria-pressed="false" title="Solo"><span class="solo-lbl" aria-hidden="true">S</span></button>
+    </div>
   </div>
 </template>
 

@@ -140,6 +140,7 @@ function fader(input, output, change) {
     const db = +input.value;
     input.parentElement?.style.setProperty("--g", frac(db));
     output.textContent = fmt(db);
+    output.classList?.toggle("hot", db > 0);
   };
   input.oninput = () => { show(); change(+input.value); };
   input.ondblclick = () => { input.value = 0; input.oninput(); };
@@ -163,6 +164,8 @@ fader(vol, $("gain"), () => {
 $("mute-all").onclick = () => {
   muteAll = !muteAll;
   $("mute-all").setAttribute("aria-pressed", String(muteAll));
+  const icon = $("mute-all").querySelector(".ms");
+  if (icon) icon.textContent = muteAll ? "volume_off" : "volume_up";
   $("master").classList.toggle("off", muteAll);
   mixGains();
 };
@@ -326,7 +329,7 @@ function roster(m) {
 function setOn(v) {
   on = v;
   $("listen").setAttribute("aria-pressed", String(v));
-  $("label").textContent = v ? "Stop" : "Listen";
+  $("label").textContent = v ? "Live" : (room || demo ? "Listen" : "Join");
   if (v || demo) startMeterLoop(); else stopMeterLoop();
 }
 
