@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.8.1 (2026-12-26)
+
+- improvement: Rebuilt the web player interface to match the RELAY plugin, with the MA | RELAY header, segmented Off/Live switch, stereo OUT meter with dB scale, and matching per-person mixer strips.
+
 ## 0.8.0 (2026-12-26)
 
 - feat: Cut plugin-to-plugin audio frames to 5 ms and added RFC 2198 redundant packets so single lost Wi-Fi packets recover without dropouts. Redundancy drops out on congested links below 32 kbps and turns back on at 48 kbps.
