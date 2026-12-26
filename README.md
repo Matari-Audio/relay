@@ -1,6 +1,4 @@
-# RELAY
-
-![The RELAY editor sharing a room](docs/images/relay-editor.png)
+<img src="docs/images/relay-hero.svg" alt="Matari Audio. RELAY. Share DAW audio on the web." width="100%">
 
 An insert that sends and receives the track it sits on, peer to peer. Enter
 the same room name or number in both plugins: they connect automatically.
