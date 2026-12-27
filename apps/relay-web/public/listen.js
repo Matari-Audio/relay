@@ -449,29 +449,63 @@ function requestOffer(sock) {
   });
 }
 
+function hasLivePeer() {
+  return !!(pc?.relayWasLive && (pc.connectionState === "connected" || pc.connectionState === "disconnected"));
+}
+
+function clearPongTimer(sock) {
+  if (!sock?.relayPongTimer) return;
+  clearTimeout(sock.relayPongTimer);
+  sock.relayPongTimer = null;
+}
+
 function connect() {
   clearTimeout(retry);
   timing = { start: performance.now() };
+  const prev = ws;
+  ws = undefined;
+  if (prev) {
+    clearPongTimer(prev);
+    try { prev.close(1000, "reconnect"); } catch {}
+  }
   let sock;
   try {
     sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${signal}/${room}/peer?sid=${sid}`);
   } catch {
+    if (hasLivePeer()) {
+      tries++;
+      const wait = Math.min(15_000, 1000 * 2 ** Math.min(tries - 1, 4)) * (0.5 + Math.random() / 2);
+      retry = setTimeout(connect, wait);
+      return;
+    }
     return fail("Could not connect", "Check your connection and press Listen to retry.");
   }
   ws = sock;
-  waitFor(15_000, "Connection timed out", "Check your connection and press Listen to retry.");
-  sock.relayPong = Date.now();
-  sock.onopen = () => { if (sock === ws) { sock.relayPong = Date.now(); timing.socket = performance.now(); report("socket"); } };
+  if (!hasLivePeer()) {
+    waitFor(15_000, "Connection timed out", "Check your connection and press Listen to retry.");
+  }
+  sock.onopen = () => { if (sock === ws) { timing.socket = performance.now(); report("socket"); } };
   sock.onmessage = ({ data }) => {
     if (sock !== ws) return;
-    sock.relayPong = Date.now();
+    clearPongTimer(sock);
     if (!on || data === "pong") return;
     let m;
     try { m = JSON.parse(data); } catch {
       return fail("Connection error", "The server sent an invalid response. Press Listen to retry.");
     }
-    if (m.t === "ice") { servers = m.servers; requestOffer(sock); }
-    else if (m.t === "host") requestOffer(sock);
+    if (m.t === "ice") {
+      servers = m.servers;
+      if (hasLivePeer()) {
+        tries = 0;
+        clearTimeout(deadline);
+      } else {
+        requestOffer(sock);
+      }
+    }
+    else if (m.t === "host") {
+      if (hasLivePeer()) clearTimeout(deadline);
+      else requestOffer(sock);
+    }
     else if (m.t === "offer") {
       waitFor(30_000, "Connection timed out", "Check browser privacy settings, VPN, firewall, or network, then press Listen to retry.");
       const result = answer(m.sdp, m.servers, m.trickle === true);
@@ -493,8 +527,10 @@ function connect() {
     }
     else if (m.code === "no-host") {
       clearTimeout(deadline);
-      closePeer();
-      status("Waiting for host", "warn");
+      if (!hasLivePeer()) {
+        closePeer();
+        status("Waiting for host", "warn");
+      }
     }
     else if (m.code === "denied") {
       fail("Wrong password", "Check the password and press Listen to retry.");
@@ -504,15 +540,19 @@ function connect() {
     else if (m.code === "full") fail("Room is full", "Try again when a place is available.");
   };
   sock.onclose = (e) => {
+    clearPongTimer(sock);
     if (!on || sock !== ws) return;
-    report("socket-closed", { code: e?.code, reason: e?.reason });
+    const live = hasLivePeer();
+    report("socket-closed", { code: e?.code, reason: e?.reason, keptLive: live });
     clearTimeout(deadline);
-    closePeer();
+    if (!live) {
+      closePeer();
+      status("Reconnecting", "warn");
+    }
     // Keep retrying with capped exponential backoff (1s -> 15s jittered) instead
     // of permanently surrendering after 3 drops during long sessions.
     tries++;
     const wait = Math.min(15_000, 1000 * 2 ** Math.min(tries - 1, 4)) * (0.5 + Math.random() / 2);
-    status("Reconnecting", "warn");
     retry = setTimeout(connect, wait);
   };
 }
@@ -575,7 +615,7 @@ async function answer(sdp, acceptedServers, trickle = false) {
     gathered();
   };
   conn.ontrack = ({ track, streams, receiver }) => {
-    if (conn !== pc || sock !== ws) return;
+    if (conn !== pc) return;
     applyReceiverJitter(receiver);
     const stream = streams[0] ?? new MediaStream([track]);
     // relay-slot-<n>: one person (sources hosts); anything else: the host's mix.
@@ -583,19 +623,19 @@ async function answer(sdp, acceptedServers, trickle = false) {
     try {
       const audio = attach(slot ? +slot : "room", stream);
       Promise.all([audio.play(), ctx.resume()]).then(() => {
-        if (!on || conn !== pc || sock !== ws) return;
+        if (!on || conn !== pc) return;
         conn.relayAudioReady = true;
         if (conn.connectionState === "connected") {
           clearTimeout(deadline);
           status("Live", "ok");
         }
       }).catch(() => {
-        if (on && conn === pc && sock === ws) {
+        if (on && conn === pc) {
           fail("Audio blocked", "Allow audio playback in your browser, then press Listen to retry.");
         }
       });
     } catch {
-      if (on && conn === pc && sock === ws) {
+      if (on && conn === pc) {
         fail("Audio unavailable", "Check your browser audio settings or try another browser, then press Listen to retry.");
       }
     }
@@ -607,6 +647,7 @@ async function answer(sdp, acceptedServers, trickle = false) {
     report("state");
     if (s === "connected") {
       tries = 0;
+      conn.relayWasLive = true;
       if (timing) timing.connected = performance.now();
       if (conn.relayAudioReady) {
         clearTimeout(deadline);
@@ -616,13 +657,23 @@ async function answer(sdp, acceptedServers, trickle = false) {
         waitFor(15_000, "Audio did not start", "Check your browser audio settings, then press Listen to retry.");
       }
     }
-    else if (s === "failed") fail("Connection failed", "Check browser privacy settings, VPN, firewall, or network, then press Listen to retry.");
+    else if (s === "failed") {
+      if (conn.relayWasLive) {
+        report("ice-failed-retry");
+        closePeer();
+        status("Reconnecting", "warn");
+        if (ws?.readyState === WebSocket.OPEN) requestOffer(ws); else connect();
+      } else {
+        fail("Connection failed", "Check browser privacy settings, VPN, firewall, or network, then press Listen to retry.");
+      }
+    }
     else if (s === "disconnected") {
       status("Reconnecting", "warn");
       conn.relayRetry = setTimeout(() => {
         if (!on || conn !== pc || conn.connectionState !== "disconnected") return;
-        if (sock.readyState === WebSocket.OPEN) requestOffer(sock); else connect();
-      }, 2000);
+        closePeer();
+        if (ws?.readyState === WebSocket.OPEN) requestOffer(ws); else connect();
+      }, 8_000);
     }
   };
   // Hosts up to 0.8.2 garble Opus voice modes. Without in-band FEC and at 96 kbps
@@ -767,7 +818,8 @@ function stop() {
   clearTimeout(deadline);
   const sock = ws;
   ws = undefined;
-  sock?.close();
+  clearPongTimer(sock);
+  sock?.close(1000, "stop");
   closePeer();
   talk(false);
   roster({ peers: [] });
@@ -956,12 +1008,17 @@ document.addEventListener("click", (e) => { if (!$("menu").hidden && !$("menu").
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("menu").hidden) { menu(false); $("more").focus(); } });
 
 setInterval(() => {
-  if (ws?.readyState !== 1) return;
-  if (ws.relayPong && Date.now() - ws.relayPong > 45_000) {
-    ws.close();
-    return;
+  const sock = ws;
+  if (sock?.readyState !== 1) return;
+  if (!sock.relayPongTimer) {
+    sock.relayPongTimer = setTimeout(() => {
+      if (sock === ws && sock.readyState === 1) {
+        report("pong-timeout");
+        sock.close(4002, "pong-timeout");
+      }
+    }, 15_000);
   }
-  ws.send("ping");
+  sock.send("ping");
 }, 30_000);
 // Incoming bitrate (all tracks) and route: the host adapts bitrate to the slowest listener's line.
 let rxBytes = 0;

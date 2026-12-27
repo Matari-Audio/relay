@@ -98,6 +98,25 @@ or when its connection fails.
   when the host connects or leaves and when a peer goes in or out. `you` is
   the receiver's own id (`null` for the host). Clients ignore message types
   they do not know, so older plugins and pages are unaffected.
+- On `leave`, the room object includes the WebSocket close `code` when present
+  (`{t:"leave", id, code}`). Hosts tear down a peer immediately on clean closes
+  (`1000`, `1001`, `1005`, `1008`, `4000`, or omitted) or before WebRTC connects,
+  while keeping an established peer alive across abnormal signaling drops
+  (`1006`, `4002`) so ICE decides whether the media path actually died.
+- Likewise, browser listeners and joining plugins keep an established WebRTC
+  audio connection playing across transient signaling WebSocket drops and
+  reconnects rather than tearing down audio on `onclose`, `no-host`, or `ice`.
+- Browser and plugin clients send `"ping"` over the signaling socket (Cloudflare's
+  Hibernation API auto-responds `"pong"` without waking the object). Browsers
+  arm a 15 s pong timer only *after* sending `"ping"` so background-tab timer
+  throttling never triggers false disconnects, closing stale sockets with code
+  `4002` (`"pong-timeout"`) and clean user stops with `1000`.
+- Active plugins also write rotating local JSONL diagnostics (2 MiB × 2, off the
+  audio thread, with no passwords, host keys, or raw IP addresses) to
+  `$XDG_STATE_HOME/matari/relay/relay.jsonl` (Linux),
+  `~/Library/Logs/Matari/RELAY/relay.jsonl` (macOS), or
+  `%LOCALAPPDATA%\Matari\RELAY\relay.jsonl` (Windows), overridable with
+  `RELAY_LOG_PATH`. Inspect locally with `tools/relay-diag.py`.
 - `auth` is `hex(relay_core::tag(room, password))`, which the host compares
   with its own.
 - Hosts include known candidates in offers. With `trickle:true`, browsers send
@@ -164,7 +183,9 @@ healthy links, dividing `0.8 × estimate - overhead` by 2 while RED is active,
 and shedding RED via `set_red_send(false)` with hysteresis when per-frame Opus
 would drop below 32 kbps) and gate sustained silence (300 ms), keeping the
 encoder and RTP clock running for immediate resumption. An ICE disconnection
-gets two seconds to recover before reconnecting.
+gets five seconds on plugins (on top of `str0m`'s STUN consent retries) and
+eight seconds in browsers to recover before reconnecting; a previously live
+browser session that reaches `failed` automatically retries instead of stopping.
 
 The browser answer explicitly requests Opus stereo (`stereo=1`). Browser
 listeners can toggle between **Voice** mode (96 kbps, no in-band FEC so Opus

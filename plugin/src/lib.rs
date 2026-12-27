@@ -392,6 +392,7 @@ impl Plugin for Relay {
                 .playout
                 .render_with_mode(l, r, shared.hosting.load(Relaxed));
             shared.latency.store(state.playout.target() as u32, Relaxed);
+            shared.underruns.store(state.playout.underruns, Relaxed);
             add(buffer, l, r, outs);
         }
         let mut out = [0.0; 2];

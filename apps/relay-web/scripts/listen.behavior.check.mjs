@@ -31,9 +31,10 @@ function browser({ brave = false, webRtc = true, constructorThrows = false, reje
   class Socket {
     static OPEN = 1;
     constructor() { this.readyState = 1; this.sent = []; sockets.push(this); }
-    send(message) { this.sent.push(JSON.parse(message)); }
-    close() { this.readyState = 3; this.onclose?.(); }
+    send(message) { this.sent.push(message === "ping" ? "ping" : JSON.parse(message)); }
+    close(code, reason) { this.closeCode = code; this.closeReason = reason; this.readyState = 3; this.onclose?.({ code, reason }); }
     message(message) { this.onmessage({ data: JSON.stringify(message) }); }
+    rawMessage(data) { this.onmessage({ data }); }
   }
   class Peer {
     constructor() {
@@ -440,4 +441,120 @@ test("diagnostics guard against SSRC switches and include volume and stream coun
   const third = page.reports.filter((r) => r.step === "playing").at(-1);
   assert.equal(third.kbps, 192, "positive kbps resumes once steady on the new SSRC");
   assert.equal(third.energy, 1.5);
+});
+
+test("background-tab timer throttling does not self-close a healthy WebSocket", async () => {
+  const page = browser();
+  page.click();
+  const socket = page.sockets[0];
+  socket.message({ t: "ice", servers: [] });
+  await flush();
+  socket.message(offer);
+  await flush();
+  page.peers[0].track();
+  page.peers[0].state("connected");
+  await flush();
+
+  // Simulate 65 s background tab throttle without any messages before the interval fires.
+  page.advance(65_000);
+  page.tick(30_000);
+  assert.equal(socket.readyState, 1, "must send ping first instead of closing on elapsed time");
+  assert.equal(socket.sent.at(-1), "ping");
+
+  // Server responds with pong within 15 s -> stays open past 15 s.
+  page.advance(5_000);
+  socket.rawMessage("pong");
+  page.advance(20_000);
+  assert.equal(socket.readyState, 1, "pong cancels the 15 s timeout");
+
+  // Real half-open socket (no pong for >15 s after ping) closes with app code 4002.
+  page.tick(30_000);
+  page.advance(15_001);
+  assert.equal(socket.readyState, 3);
+  assert.equal(socket.closeCode, 4002);
+  assert.equal(page.reports.some((r) => r.step === "pong-timeout"), true);
+});
+
+test("transient signaling socket drop and reconnect preserve live WebRTC audio", async () => {
+  const page = browser();
+  page.click();
+  const s1 = page.sockets[0];
+  s1.message({ t: "ice", servers: [] });
+  await flush();
+  s1.message(offer);
+  await flush();
+  const p1 = page.peers[0];
+  p1.track();
+  p1.state("connected");
+  await flush();
+  assert.match(page.status(), /live/i);
+
+  // Signaling socket drops abnormally (1006): live peer stays open and Live status holds.
+  s1.close(1006, "");
+  assert.equal(p1.connectionState, "connected", "WS drop must not tear down live WebRTC");
+  assert.match(page.status(), /live/i);
+  assert.equal(page.reports.at(-1).keptLive, true);
+
+  // Background WS reconnects and receives ice + no-host + host -> never kills live pc or triggers 15 s timeout.
+  page.advance(2_000);
+  assert.equal(page.sockets.length, 2);
+  const s2 = page.sockets[1];
+  s2.message({ t: "ice", servers: [] });
+  s2.message({ code: "no-host" });
+  s2.message({ t: "host" });
+  await flush();
+  page.advance(20_000);
+  assert.equal(p1.connectionState, "connected", "live peer survives WS reconnect without 15 s timeout");
+  assert.equal(s2.sent.filter((m) => m.t === "hello").length, 0, "no replacement hello while live");
+  assert.match(page.status(), /live/i);
+
+  // If ICE later disconnects, browser waits 8 s, tears down the dead peer, and requests a new offer over the *current* ws (s2).
+  p1.state("disconnected");
+  page.advance(5_000);
+  assert.equal(s2.sent.filter((m) => m.t === "hello").length, 0, "does not renegotiate before 8 s");
+  page.advance(3_001);
+  await flush();
+  assert.equal(p1.connectionState, "closed", "8 s expiry closes stale peer before re-offering");
+  assert.equal(s2.sent.filter((m) => m.t === "hello").length, 1, "re-offers over current ws after 8 s");
+
+  // If the host genuinely left before 8 s expiry, no-host transitions cleanly to Waiting for host and a new host re-offers.
+  s2.message({ code: "no-host" });
+  assert.match(page.status(), /waiting for host/i);
+  s2.message({ t: "host" });
+  await flush();
+  assert.equal(s2.sent.filter((m) => m.t === "hello").length, 2, "host arrival re-offers after dead peer closed");
+
+  // Re-establish a live connection, drop WS, then let ICE disconnect expire at 8 s while WS is closed -> reconnects and sends hello on ice.
+  s2.message(offer);
+  await flush();
+  const p2 = page.peers[0];
+  p2.track();
+  p2.state("connected");
+  await flush();
+  s2.close(1006, "");
+  p2.state("disconnected");
+  page.advance(8_001);
+  assert.equal(p2.connectionState, "closed", "8 s expiry closes dead peer even when ws is closed");
+  const s3 = page.sockets.at(-1);
+  assert.notEqual(s3, s2, "opened a fresh socket to recover");
+  s3.message({ t: "ice", servers: [] });
+  await flush();
+  assert.equal(s3.sent.filter((m) => m.t === "hello").length, 1, "ice after 8 s close sends hello instead of stranding dead peer");
+
+  // If a previously live connection transitions to failed, it auto-reconnects instead of stopping.
+  s3.message(offer);
+  await flush();
+  const p3 = page.peers[0];
+  p3.track();
+  p3.state("connected");
+  await flush();
+  p3.state("failed");
+  await flush();
+  assert.equal(page.reports.some((r) => r.step === "ice-failed-retry"), true);
+  assert.match(page.status(), /connecting/i);
+  assert.equal(s3.sent.filter((m) => m.t === "hello").length, 2);
+
+  // Clean Stop sends WebSocket code 1000.
+  page.click();
+  assert.equal(s3.closeCode, 1000);
 });

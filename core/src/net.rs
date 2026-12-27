@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use rtrb::{Consumer, Producer};
 use serde_json::{Value, json};
 
+use crate::diag;
 use crate::mdns::{Mdns, hex};
 use crate::playout::StreamPlayout;
 use crate::rtc::{Guest, Host, Resample, resampler};
@@ -112,11 +113,17 @@ pub(crate) fn lan_ip() -> Option<std::net::IpAddr> {
 }
 
 struct Session {
+    inst: u64,
+    room_slug: String,
     sock: UdpSocket,
     role: Role,
     automatic: bool,
     discover: bool,
     next_role: Option<Role>,
+    /// Deferred automatic role transition while a WebRTC session is still live
+    /// (`Share` when `ice(role=host)` arrives, `Room` on `no-host`, `Join` when
+    /// `ice(role=peer)` arrives on a live Share).
+    pending_role: Option<Role>,
     tag: [u8; 8],
     /// Share: listeners and when each last said HELLO.
     peers: Vec<LanPeer>,
@@ -181,12 +188,25 @@ impl Session {
                 let auto = if s.automatic { "&auto=1" } else { "" };
                 format!("/{room}/host?key={key}{auto}&v={CLIENT_VER}&os={CLIENT_OS}")
             }
-            _ if s.guest.is_some() => format!("/{room}/peer?v={CLIENT_VER}&os={CLIENT_OS}"),
+            _ if s.guest.is_some() => {
+                format!("/{room}/peer?kind=plugin&v={CLIENT_VER}&os={CLIENT_OS}")
+            }
             _ => return Some(s),
         };
         if !room.is_empty() {
-            s.signal = Some(Signal::connect(SITE, &path));
+            s.signal = Some(Signal::connect(SITE, &path, s.inst));
         }
+        diag::log(
+            s.inst,
+            "session_open",
+            json!({
+                "role": format!("{:?}", s.role),
+                "auto": s.automatic,
+                "room": s.room_slug,
+                "ver": CLIENT_VER,
+                "os": CLIENT_OS,
+            }),
+        );
         Some(s)
     }
 
@@ -240,7 +260,8 @@ impl Session {
         let room = crate::slug(&Shared::text(&shared.room));
         let tag = tag(&room, &Shared::text(&shared.password));
         let port = sock.local_addr().ok()?.port();
-        let (mdns, rtc, guest) = match (role, host) {
+        let inst = diag::next_instance();
+        let (mdns, mut rtc, mut guest) = match (role, host) {
             (Role::Share, _) => (
                 (discover && !automatic)
                     .then(|| Mdns::advertise(&room, tag, port))
@@ -257,12 +278,21 @@ impl Session {
             ),
             _ => (None, None, None),
         };
+        if let Some(h) = rtc.as_mut() {
+            h.set_inst(inst);
+        }
+        if let Some(g) = guest.as_mut() {
+            g.set_inst(inst);
+        }
         Some(Self {
+            inst,
+            room_slug: room,
             sock,
             role,
             automatic,
             discover,
             next_role: None,
+            pending_role: None,
             tag,
             peers: Vec::new(),
             host,
@@ -354,16 +384,28 @@ impl Session {
         }
         self.signaling(now);
         if let Some(role) = self.next_role.take() {
+            diag::log(
+                self.inst,
+                "role_switch",
+                json!({"from": format!("{:?}", self.role), "to": format!("{role:?}")}),
+            );
             if role == Role::Room {
                 if let Some(next) = Self::open(shared, role) {
                     *self = next;
                 }
             } else if let Some(mut next) = Self::build(shared, role, self.discover) {
+                next.inst = self.inst;
                 next.automatic = true;
                 next.signal = self.signal.take();
                 next.up = true;
                 if role == Role::Share && next.rtc.is_none() {
                     next.rtc = Host::new(self.discover);
+                }
+                if let Some(h) = next.rtc.as_mut() {
+                    h.set_inst(next.inst);
+                }
+                if let Some(g) = next.guest.as_mut() {
+                    g.set_inst(next.inst);
                 }
                 // Skip the 1.5 s mDNS delay on automatic peer election without
                 // unchecked Instant subtraction; mDNS still runs in parallel.
@@ -373,7 +415,11 @@ impl Session {
             return;
         }
         if self.automatic && self.up && self.role == Role::Share && self.rtc.is_none() {
-            self.rtc = Host::new(self.discover);
+            let mut host = Host::new(self.discover);
+            if let Some(h) = host.as_mut() {
+                h.set_inst(self.inst);
+            }
+            self.rtc = host;
         }
         if self.automatic
             && self.discover
@@ -436,6 +482,13 @@ impl Session {
                 if resized {
                     shared.wake_ui();
                 }
+                if self.automatic
+                    && self.pending_role == Some(Role::Join)
+                    && self.rtc.as_ref().is_none_or(|h| h.len() == 0)
+                {
+                    self.pending_role = None;
+                    self.next_role = Some(Role::Join);
+                }
                 shared.put(&shared.peers, (self.peers.len() + internet) as u32);
                 shared.set_net(if !self.peers.is_empty() {
                     Net::Lan
@@ -494,6 +547,14 @@ impl Session {
                     );
                     if g.poll(now, shared.rate.load(Relaxed), rx) {
                         self.hello_sent = false;
+                        if let Some(role) = self.pending_role.take()
+                            && self.automatic
+                        {
+                            self.next_role = Some(match role {
+                                Role::Share if self.up => Role::Share,
+                                _ => Role::Room,
+                            });
+                        }
                     }
                     for (candidate, ufrag) in g.trickle() {
                         if let Some(signal) = &self.signal {
@@ -522,9 +583,9 @@ impl Session {
         }
     }
 
-    /// Report host or guest link quality over the existing signaling socket on
-    /// live/LAN transitions (throttled) and every `LINK_LOG_EVERY` while active.
-    /// Idle sessions send nothing so the signaling Durable Object can hibernate.
+    /// Report host or guest link quality locally and over the existing signaling
+    /// socket on live/LAN transitions (throttled) and every `LINK_LOG_EVERY` while
+    /// active. Idle sessions send nothing so the signaling Durable Object hibernates.
     fn report_link(
         &mut self,
         shared: &Shared,
@@ -533,12 +594,6 @@ impl Session {
         active: bool,
         lan: bool,
     ) {
-        if !self.up {
-            return;
-        }
-        let Some(signal) = self.signal.as_ref() else {
-            return;
-        };
         let changed = sig != self.last_link_sig;
         let due = if changed {
             self.last_link_log
@@ -553,21 +608,27 @@ impl Session {
             return;
         }
         let rate = shared.rate.load(Relaxed);
+        let underruns = shared.underruns.load(Relaxed);
         let msg = match self.role {
             Role::Share => self
                 .rtc
                 .as_mut()
-                .map(|h| h.link_stats(rate, self.peers.len())),
+                .map(|h| h.link_stats(rate, self.peers.len(), underruns)),
             Role::Join => self
                 .guest
                 .as_mut()
-                .map(|g| g.link_stats(rate, shared.latency.load(Relaxed), lan)),
+                .map(|g| g.link_stats(rate, shared.latency.load(Relaxed), underruns, lan)),
             Role::Off | Role::Room => None,
         };
         if let Some(msg) = msg {
             self.last_link_log = Some(now);
             self.last_link_sig = sig;
-            signal.send(&msg);
+            diag::log(self.inst, "link", msg.clone());
+            if self.up
+                && let Some(signal) = self.signal.as_ref()
+            {
+                signal.send(&msg);
+            }
         }
     }
 
@@ -598,32 +659,89 @@ impl Session {
             let id = v["id"].to_string();
             match (s("t"), self.rtc.as_mut(), self.guest.as_mut()) {
                 // Each connect starts with `ice`: whatever went wrong before
-                // is over, and a joiner says hello.
+                // is over, and a joiner says hello unless it already has a live
+                // WebRTC session (a transient signaling drop must not tear down
+                // playing P2P audio).
                 // ponytail: TURN servers in it are unused; str0m has no TURN client.
                 ("ice", ..) => {
-                    (self.trouble, self.up, self.hello_sent) = (None, true, false);
-                    if self.automatic && s("role") == "peer" && self.role == Role::Share {
-                        self.next_role = Some(Role::Join);
-                    } else if self.automatic && s("role") == "host" && self.role == Role::Join {
-                        self.next_role = Some(Role::Share);
-                    } else if self.automatic && self.role == Role::Share && self.rtc.is_none() {
-                        self.rtc = Host::new(self.discover);
+                    let has_live = match self.role {
+                        Role::Share => self.rtc.as_ref().is_some_and(|h| h.live() > 0),
+                        Role::Join => self.guest.as_ref().is_some_and(Guest::has_session),
+                        Role::Off | Role::Room => false,
+                    };
+                    self.trouble = None;
+                    self.up = true;
+                    if !has_live {
+                        self.pending_role = None;
+                        self.hello_sent = false;
+                        if self.automatic && s("role") == "peer" && self.role == Role::Share {
+                            self.next_role = Some(Role::Join);
+                        } else if self.automatic && s("role") == "host" && self.role == Role::Join {
+                            self.next_role = Some(Role::Share);
+                        } else if self.automatic && self.role == Role::Share && self.rtc.is_none() {
+                            let mut host = Host::new(self.discover);
+                            if let Some(h) = host.as_mut() {
+                                h.set_inst(self.inst);
+                            }
+                            self.rtc = host;
+                        }
+                    } else {
+                        if self.automatic && s("role") == "host" && self.role == Role::Join {
+                            self.pending_role = Some(Role::Share);
+                        } else if self.automatic && s("role") == "peer" && self.role == Role::Share
+                        {
+                            self.pending_role = Some(Role::Join);
+                        } else {
+                            self.pending_role = None;
+                        }
+                        diag::log(
+                            self.inst,
+                            "signal_event",
+                            json!({
+                                "kind": "ice_kept_live",
+                                "role": format!("{:?}", self.role),
+                                "pendingRole": self.pending_role.map(|r| format!("{r:?}")),
+                            }),
+                        );
                     }
                 }
                 ("error", ..) => match s("code") {
-                    "taken" => self.trouble = Some(Net::Taken),
-                    "denied" => self.trouble = Some(Net::Denied),
+                    "taken" => {
+                        self.trouble = Some(Net::Taken);
+                        diag::log(self.inst, "signal_event", json!({"kind": "taken"}));
+                    }
+                    "denied" => {
+                        self.trouble = Some(Net::Denied);
+                        diag::log(self.inst, "signal_event", json!({"kind": "denied"}));
+                    }
                     // Hold the hello until `host`: one sent now would reach
                     // a host that arrives meanwhile, and so would the one
-                    // after `host`, and two offers cross.
+                    // after `host`, and two offers cross. If WebRTC audio is
+                    // still live (transient host WS blip), defer promotion.
                     "no-host" => {
                         self.up = false;
+                        let live_guest = self.guest.as_ref().is_some_and(Guest::has_session);
+                        diag::log(
+                            self.inst,
+                            "signal_event",
+                            json!({"kind": "no-host", "keptLive": live_guest}),
+                        );
                         if self.automatic && self.role == Role::Join {
-                            self.next_role = Some(Role::Room);
+                            if live_guest {
+                                self.pending_role = Some(Role::Room);
+                            } else {
+                                self.next_role = Some(Role::Room);
+                            }
                         }
                     }
                     // full: wait for a reconnect's `ice`.
-                    _ => {}
+                    code => {
+                        diag::log(
+                            self.inst,
+                            "signal_event",
+                            json!({"kind": "error", "code": code}),
+                        );
+                    }
                 },
                 ("hello", Some(h), _) if h.awaiting(&id) => {}
                 ("roster", Some(h), _) => {
@@ -659,8 +777,32 @@ impl Session {
                 ("answer", Some(h), _) => h.answer(&id, s("sdp")),
                 ("candidate", Some(h), _) => h.candidate(&id, s("candidate"), s("ufrag")),
                 ("candidate", _, Some(g)) => g.candidate(s("candidate"), s("ufrag")),
-                ("leave", Some(h), _) => h.leave(&id),
-                ("host", ..) => (self.up, self.hello_sent) = (true, false),
+                ("leave", Some(h), _) => {
+                    let code = v["code"].as_u64();
+                    if matches!(code, Some(1006 | 4002)) && h.has_session(&id) {
+                        diag::log(
+                            self.inst,
+                            "signal_event",
+                            json!({"kind": "leave_kept_live", "id": id, "code": code}),
+                        );
+                    } else {
+                        diag::log(
+                            self.inst,
+                            "peer_drop",
+                            json!({"id": id, "reason": "signal_leave", "code": code}),
+                        );
+                        h.leave(&id);
+                    }
+                }
+                ("host", ..) => {
+                    self.up = true;
+                    self.pending_role = None;
+                    if !self.guest.as_ref().is_some_and(Guest::has_session) {
+                        self.hello_sent = false;
+                    } else {
+                        diag::log(self.inst, "signal_event", json!({"kind": "host_kept_live"}));
+                    }
+                }
                 ("offer", _, Some(g)) if !lan_selected => {
                     if let Some(sdp) = g.offer(s("sdp"), now) {
                         signal.send(&json!({"t": "answer", "sdp": sdp}));
@@ -1317,6 +1459,124 @@ mod tests {
         }
     }
 
+    #[test]
+    fn signaling_blip_does_not_drop_live_host_peer_or_live_guest() {
+        let now = Instant::now();
+        // 1. Host: abnormal close (1006/4002) keeps live peer; clean close (1000) drops it.
+        let hs = Shared::new();
+        hs.rate.store(48_000, Relaxed);
+        let mut host = Session::build(&hs, Role::Share, false).unwrap();
+        let (hout, _hfrom) = std::sync::mpsc::channel();
+        let (hto, hinbox) = std::sync::mpsc::channel();
+        host.signal = Some(Signal {
+            out: hout,
+            inbox: hinbox,
+        });
+        host.up = true;
+        let sdp = host.rtc.as_mut().unwrap().offer("42", false, now).unwrap();
+        // Pair with a real Guest so both sides actually reach WebRTC connected state.
+        let js = Shared::new();
+        js.rate.store(48_000, Relaxed);
+        let mut join = Session::build(&js, Role::Join, false).unwrap();
+        join.automatic = true;
+        let (jout, jfrom) = std::sync::mpsc::channel();
+        let (jto, jinbox) = std::sync::mpsc::channel();
+        join.signal = Some(Signal {
+            out: jout,
+            inbox: jinbox,
+        });
+        join.up = true;
+        join.hello_sent = true;
+        join.skip_lan_wait = true;
+        let answer = join.guest.as_mut().unwrap().offer(&sdp, now).unwrap();
+        host.rtc.as_mut().unwrap().answer("42", &answer);
+        let ((_, mut htx), (mut hrx, _)) = crate::rings();
+        let ((_, mut jtx), (mut jrx, _)) = crate::rings();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && !(host.rtc.as_ref().unwrap().has_session("42")
+                && join.guest.as_ref().unwrap().has_session())
+        {
+            host.step(&hs, &mut htx, &mut hrx);
+            join.step(&js, &mut jtx, &mut jrx);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(host.rtc.as_ref().unwrap().has_session("42"));
+        assert!(join.guest.as_ref().unwrap().has_session());
+
+        // Host receives abnormal leave (1006 and 4002) -> keeps live peer.
+        hto.send(Msg::Text(
+            json!({"t": "leave", "id": 42, "code": 1006}).to_string(),
+        ))
+        .unwrap();
+        hto.send(Msg::Text(
+            json!({"t": "leave", "id": 42, "code": 4002}).to_string(),
+        ))
+        .unwrap();
+        host.signaling(Instant::now());
+        assert!(
+            host.rtc.as_ref().unwrap().has_session("42"),
+            "abnormal signaling close must not drop a live peer"
+        );
+
+        // Drain handshake-phase messages (link transition, trickle candidates) before testing blip.
+        while jfrom.try_recv().is_ok() {}
+
+        // Guest experiences signaling drop + reconnect (ice, no-host, host) -> stays live, no re-hello.
+        jto.send(Msg::Down).unwrap();
+        jto.send(Msg::Up).unwrap();
+        jto.send(Msg::Text(json!({"t": "ice", "role": "host"}).to_string()))
+            .unwrap();
+        jto.send(Msg::Text(
+            json!({"t": "error", "code": "no-host"}).to_string(),
+        ))
+        .unwrap();
+        join.signaling(Instant::now());
+        assert!(
+            join.next_role.is_none(),
+            "live guest must defer automatic promotion on transient no-host"
+        );
+        assert_eq!(join.pending_role, Some(Role::Room));
+        assert!(join.hello_sent, "must not re-hello while WebRTC is live");
+        jto.send(Msg::Text(json!({"t": "host"}).to_string()))
+            .unwrap();
+        join.signaling(Instant::now());
+        assert_eq!(join.pending_role, None);
+        assert!(join.hello_sent);
+        assert!(
+            jfrom.try_recv().is_err(),
+            "signaling blip must not trigger a replacement hello"
+        );
+
+        // If the server elects this live automatic Join as host (`ice(role=host)`),
+        // it stays live until WebRTC actually fails, then promotes cleanly to Role::Share.
+        jto.send(Msg::Text(json!({"t": "ice", "role": "host"}).to_string()))
+            .unwrap();
+        join.signaling(Instant::now());
+        assert_eq!(join.pending_role, Some(Role::Share));
+        assert!(join.next_role.is_none());
+        // Host receives clean leave (1000) -> drops peer immediately.
+        hto.send(Msg::Text(
+            json!({"t": "leave", "id": 42, "code": 1000}).to_string(),
+        ))
+        .unwrap();
+        host.signaling(Instant::now());
+        assert!(
+            !host.rtc.as_ref().unwrap().has_session("42"),
+            "clean close (1000) must drop the peer immediately"
+        );
+        // Simulate ICE timeout on the Join side (host died) -> deferred promotion to Role::Share executes.
+        join.guest.as_mut().unwrap().force_disconnect_for_test();
+        join.step(&js, &mut jtx, &mut jrx);
+        assert_eq!(join.next_role, Some(Role::Share));
+        join.step(&js, &mut jtx, &mut jrx);
+        assert_eq!(
+            join.role,
+            Role::Share,
+            "deferred ice(role=host) must promote Join to Share once WebRTC dies"
+        );
+    }
+
     /// Share → Join through the deployed signaling worker. Run with
     /// `cargo test -p relay-core live -- --ignored` after a deploy.
     #[test]
@@ -1329,7 +1589,7 @@ mod tests {
             shared.set_text(&shared.room, &room);
             shared.set_role(role);
             let mut s = Session::build(&shared, role, false).unwrap();
-            s.signal = Some(Signal::connect(SITE, &path));
+            s.signal = Some(Signal::connect(SITE, &path, s.inst));
             (shared, s)
         };
         let key = crate::random_key();
@@ -1369,7 +1629,11 @@ mod tests {
         shared.set_role(Role::Share);
         let mut host = Session::build(&shared, Role::Share, false).unwrap();
         let key = crate::random_key();
-        host.signal = Some(Signal::connect(SITE, &format!("/{room}/host?key={key}")));
+        host.signal = Some(Signal::connect(
+            SITE,
+            &format!("/{room}/host?key={key}"),
+            host.inst,
+        ));
         let ((mut send, mut tx), (mut rx, mut talk)) = crate::rings();
         let start = Instant::now();
         let (mut pushed, mut heard, mut energy, mut talking) = (0, 0usize, 0.0f64, 0);

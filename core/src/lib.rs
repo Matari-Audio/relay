@@ -4,6 +4,7 @@
 //! Threads: the host audio thread only touches the two `rtrb` rings, the
 //! peak tap and atomics. Sockets, strings and allocation live on the network thread.
 
+mod diag;
 mod mdns;
 mod net;
 mod playout;
@@ -11,10 +12,11 @@ mod portmap;
 mod rtc;
 mod signal;
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
 
+pub use diag::log_path;
 pub use net::Link;
 pub use playout::Playout;
 pub use rtc::MAX_BPS;
@@ -182,6 +184,8 @@ pub struct Shared {
     pub net: AtomicU8,
     /// Join: frames the playout buffer holds, written by the audio thread.
     pub latency: AtomicU32,
+    /// Cumulative audio-thread playout underruns (mirrored lock-free from `Playout`).
+    pub underruns: AtomicU64,
     /// Block peaks: the audio thread pushes, the editor takes.
     pub peaks: Peaks,
     /// Set while an editor is open: wakes it. Never lock blocking on the audio thread.

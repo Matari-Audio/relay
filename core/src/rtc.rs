@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,12 +15,14 @@ use opus_rs::{Application, OpusDecoder, OpusEncoder};
 use rtrb::Producer;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
+use serde_json::json;
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive, Transmit};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
+use crate::diag;
 use crate::playout::StreamPlayout;
 use crate::portmap::Mapping;
 use crate::{CHANNELS, Talker};
@@ -45,8 +48,14 @@ const PT_RED: Pt = Pt::new_with_value(63);
 const STUN_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
 /// Keep NAT external port mappings alive before consumer/CGNAT 30-60 s UDP pinholes expire.
 const STUN_REFRESH: Duration = Duration::from_secs(25);
-/// Proactive recovery after brief Wi-Fi/roaming drops.
-const RECONNECT_AFTER: Duration = Duration::from_secs(2);
+/// Grace period after `str0m` emits `IceConnectionState::Disconnected` before
+/// dropping/re-negotiating. `str0m` already waits ~8-21 s of STUN consent
+/// retransmits before `Disconnected`, so 5 s gives browser STUN checks room to
+/// recover transient hiccups without making plugin-to-plugin failover sluggish.
+const RECONNECT_AFTER: Duration = Duration::from_secs(5);
+/// Interval for `str0m` `PeerStats`, `MediaEgressStats`, `MediaIngressStats`,
+/// and RTCP Receiver Reports (loss/RTT/jitter).
+const STATS_EVERY: Duration = Duration::from_secs(2);
 /// Active STUN transaction IDs kept for RFC 5389 per-request matching.
 const MAX_STUN_TXIDS: usize = 8;
 /// Transparent low-latency SRC chunk size & sinc length (64-tap BlackmanHarris:
@@ -120,10 +129,94 @@ fn new_rtc(now: Instant, bwe: bool) -> Rtc {
         // next 5–10 ms packet; bound reordering wait to 12 ms so Playout never starves.
         .set_reordering_size_audio(2)
         .set_reordering_timeout_audio(Some(Duration::from_millis(12)))
+        .set_stats_interval(Some(STATS_EVERY))
+        .set_rtcp_report_interval_audio(STATS_EVERY)
         .enable_bwe(bwe.then(|| Bitrate::bps(bwe_target(MAX_BPS, FRAME_PLUGIN))));
     cfg.codec_config().enable_opus(true, true);
     cfg.codec_config().set_red_distances(&[1]);
     cfg.build(now)
+}
+
+/// Cached RTCP/ICE transport stats for one peer or guest connection.
+/// Updated only on `Some(v)` so empty stats windows never clobber the last RR.
+#[derive(Default)]
+struct LinkMetrics {
+    rtt_ms: Option<u32>,
+    /// Last non-empty RTCP egress loss percentage (0.0..=100.0).
+    egress_loss_pct: Option<f32>,
+    /// Last non-empty RTCP ingress loss percentage (0.0..=100.0).
+    ingress_loss_pct: Option<f32>,
+    /// Cumulative packets reported lost by remote RTCP Receiver Reports.
+    remote_lost: u64,
+    /// Remote-reported interarrival jitter (RTP timestamp units).
+    remote_jitter: u32,
+    /// Local-reported ingress jitter (RTP timestamp units).
+    ingress_jitter: u32,
+    /// Count of `IceConnectionState::Disconnected` transitions.
+    ice_drops: u64,
+    /// Count of `Writer::write` errors.
+    tx_errs: u64,
+}
+
+impl LinkMetrics {
+    fn record_rtt(&mut self, rtt: Option<Duration>) {
+        if let Some(d) = rtt {
+            self.rtt_ms = Some(d.as_millis().min(u128::from(u32::MAX)) as u32);
+        }
+    }
+
+    fn record_egress_loss(&mut self, fraction: Option<f32>) {
+        if let Some(f) = fraction
+            && f.is_finite()
+        {
+            let pct = (f.clamp(0.0, 1.0) * 1000.0).round() / 10.0;
+            self.egress_loss_pct = Some(pct);
+        }
+    }
+
+    fn record_ingress_loss(&mut self, fraction: Option<f32>) {
+        if let Some(f) = fraction
+            && f.is_finite()
+        {
+            let pct = (f.clamp(0.0, 1.0) * 1000.0).round() / 10.0;
+            self.ingress_loss_pct = Some(pct);
+        }
+    }
+
+    fn on_peer_stats(&mut self, s: &str0m::stats::PeerStats) {
+        self.record_rtt(s.rtt.or_else(|| {
+            s.selected_candidate_pair
+                .as_ref()
+                .and_then(|c| c.current_round_trip_time)
+        }));
+        self.record_egress_loss(s.egress_loss_fraction);
+        self.record_ingress_loss(s.ingress_loss_fraction);
+    }
+
+    fn on_egress_stats(&mut self, s: &str0m::stats::MediaEgressStats) {
+        self.record_rtt(s.rtt);
+        self.record_egress_loss(s.loss);
+        if let Some(ref r) = s.remote {
+            self.remote_lost = r.packets_lost;
+            self.remote_jitter = r.jitter;
+        }
+    }
+
+    fn on_ingress_stats(&mut self, s: &str0m::stats::MediaIngressStats) {
+        self.record_rtt(s.rtt);
+        self.record_ingress_loss(s.loss);
+        self.ingress_jitter = s.jitter;
+    }
+}
+
+fn ice_state_name(state: IceConnectionState) -> &'static str {
+    match state {
+        IceConnectionState::New => "new",
+        IceConnectionState::Checking => "checking",
+        IceConnectionState::Connected => "connected",
+        IceConnectionState::Completed => "completed",
+        IceConnectionState::Disconnected => "disconnected",
+    }
 }
 
 /// Patch `str0m`'s `enable_opus` SDP so stereo, sprop-stereo, maxaveragebitrate,
@@ -193,6 +286,7 @@ struct Ice {
     discoveries: Vec<Candidate>,
     mapping: Arc<Mutex<Option<Mapping>>>,
     buf: Vec<u8>,
+    send_errs: AtomicU64,
 }
 
 impl Ice {
@@ -264,6 +358,7 @@ impl Ice {
             discoveries: Vec::new(),
             mapping,
             buf: vec![0; 2048],
+            send_errs: AtomicU64::new(0),
         })
     }
 
@@ -358,9 +453,14 @@ impl Ice {
             .socks
             .iter()
             .find(|s| s.local_addr().ok() == Some(t.source))
+            && s.send_to(&t.contents, t.destination).is_err()
         {
-            let _ = s.send_to(&t.contents, t.destination);
+            self.send_errs.fetch_add(1, Relaxed);
         }
+    }
+
+    fn send_errs(&self) -> u64 {
+        self.send_errs.load(Relaxed)
     }
 }
 
@@ -515,6 +615,16 @@ struct Decode {
     next: Option<u64>,
     toc: u8,
     duration: usize,
+    /// Unrecovered Opus frames synthesized by PLC (after RFC 2198 RED).
+    lost_frames: u64,
+    /// Distinct short-gap burst-loss events.
+    loss_events: u64,
+    /// Out-of-order or duplicate packets dropped because `time < next`.
+    late_drops: u64,
+    /// Opus decoder errors.
+    decode_errs: u64,
+    /// Long gaps (> 60 ms) treated as silence-gate / DTX resumes.
+    dtx_gaps: u64,
 }
 
 impl Decode {
@@ -527,6 +637,11 @@ impl Decode {
             next: None,
             toc: 0,
             duration: 0,
+            lost_frames: 0,
+            loss_events: 0,
+            late_drops: 0,
+            decode_errs: 0,
+            dtx_gaps: 0,
         })
     }
 
@@ -544,11 +659,13 @@ impl Decode {
             return &self.out;
         };
         if self.next.is_some_and(|next| time < next) {
+            self.late_drops = self.late_drops.saturating_add(1);
             return &self.out;
         }
         let channels = if toc & 4 == 0 { 1 } else { 2 };
         if channels != self.channels {
             let Ok(dec) = OpusDecoder::new(48_000, channels) else {
+                self.decode_errs = self.decode_errs.saturating_add(1);
                 return &self.out;
             };
             self.dec = dec;
@@ -558,24 +675,34 @@ impl Decode {
         let gap = self.next.map_or(0, |next| time.saturating_sub(next)) as usize;
         // The native decoder accepts a single TOC byte as a lost frame.
         // PLC covers short burst loss; RFC 2198 RED recovers isolated drops losslessly.
-        if gap > 0
-            && gap <= 2_880
+        if gap > 2_880 {
+            self.dtx_gaps = self.dtx_gaps.saturating_add(1);
+        } else if gap > 0
             && self.duration > 0
             && self.toc & 3 == 0
             && gap.is_multiple_of(self.duration)
         {
-            for _ in 0..gap / self.duration {
+            let frames = gap / self.duration;
+            self.loss_events = self.loss_events.saturating_add(1);
+            self.lost_frames = self.lost_frames.saturating_add(frames as u64);
+            for _ in 0..frames {
                 let Ok(n) = self.dec.decode(&[self.toc], self.duration, &mut self.pcm) else {
+                    self.decode_errs = self.decode_errs.saturating_add(1);
                     break;
                 };
                 self.append(n);
             }
         }
-        if let Ok(n) = self.dec.decode(packet, 5_760, &mut self.pcm) {
-            self.append(n);
-            self.next = Some(time + n as u64);
-            self.toc = toc;
-            self.duration = n;
+        match self.dec.decode(packet, 5_760, &mut self.pcm) {
+            Ok(n) => {
+                self.append(n);
+                self.next = Some(time + n as u64);
+                self.toc = toc;
+                self.duration = n;
+            }
+            Err(_) => {
+                self.decode_errs = self.decode_errs.saturating_add(1);
+            }
         }
         &self.out
     }
@@ -648,6 +775,7 @@ struct Peer {
     red: bool,
     /// Audio packets written to this peer.
     tx_pkts: u64,
+    metrics: LinkMetrics,
 }
 
 impl Peer {
@@ -673,6 +801,7 @@ impl Peer {
 /// Share: every internet peer, one 5 ms CELT encoder for plugins and one
 /// 10 ms CELT encoder for browser listeners.
 pub struct Host {
+    inst: u64,
     ice: Ice,
     peers: Vec<Peer>,
     enc: OpusEncoder,
@@ -713,6 +842,7 @@ impl Host {
         web_enc.bitrate_bps = MAX_BPS as i32;
         let ice = Ice::open(map)?;
         Some(Self {
+            inst: diag::next_instance(),
             ice,
             peers: Vec::new(),
             enc,
@@ -741,6 +871,11 @@ impl Host {
         })
     }
 
+    /// Bind this host to the owning session's diagnostic instance ID.
+    pub fn set_inst(&mut self, inst: u64) {
+        self.inst = inst;
+    }
+
     pub fn len(&self) -> usize {
         self.peers.len()
     }
@@ -748,6 +883,12 @@ impl Host {
     /// Peers with audio flowing.
     pub fn live(&self) -> usize {
         self.peers.iter().filter(|p| p.live).count()
+    }
+
+    /// Whether `id` has an established WebRTC connection (including during
+    /// transient ICE disconnect recovery).
+    pub fn has_session(&self, id: &str) -> bool {
+        self.peers.iter().any(|p| p.id == id && p.live)
     }
 
     /// An offer to `id` is out and unanswered: a second hello from it
@@ -796,6 +937,7 @@ impl Host {
             estimate: target_bwe as u32,
             red: true,
             tx_pkts: 0,
+            metrics: LinkMetrics::default(),
         });
         Some(sdp)
     }
@@ -811,7 +953,7 @@ impl Host {
             return;
         };
         p.dead = p.rtc.sdp_api().accept_answer(pending, answer).is_err();
-        p.next = drain(&mut p.rtc, &self.ice, |_| {}).unwrap_or(p.next);
+        p.next = Self::drain(p, &self.ice, self.cap, Instant::now(), self.inst);
     }
 
     /// Browser candidates arrive after the answer. The offer's ICE username
@@ -825,7 +967,7 @@ impl Host {
         }
         if let Ok(c) = Candidate::from_sdp_string(candidate) {
             p.rtc.add_remote_candidate(c);
-            p.next = Self::drain(p, &self.ice, self.cap);
+            p.next = Self::drain(p, &self.ice, self.cap, Instant::now(), self.inst);
         }
     }
 
@@ -835,6 +977,7 @@ impl Host {
 
     /// Announce discoveries to peers already negotiating or playing.
     pub fn trickle(&mut self) -> Vec<(String, String, String)> {
+        let now = Instant::now();
         let mut messages = Vec::new();
         for c in self.ice.discoveries() {
             for p in &mut self.peers {
@@ -845,7 +988,7 @@ impl Host {
                 {
                     let ufrag = p.rtc.direct_api().local_ice_credentials().ufrag;
                     messages.push((p.id.clone(), candidate, ufrag));
-                    p.next = Self::drain(p, &self.ice, self.cap);
+                    p.next = Self::drain(p, &self.ice, self.cap, now, self.inst);
                 }
             }
         }
@@ -861,49 +1004,101 @@ impl Host {
             let input = Input::Receive(now, r);
             if let Some(p) = self.peers.iter_mut().find(|p| p.rtc.accepts(&input)) {
                 p.dead |= p.rtc.handle_input(input).is_err();
-                p.next = Self::drain(p, &self.ice, self.cap);
+                p.next = Self::drain(p, &self.ice, self.cap, now, self.inst);
             }
         }
         for p in &mut self.peers {
             if now >= p.next {
                 p.dead |= p.rtc.handle_input(Input::Timeout(now)).is_err();
-                p.next = Self::drain(p, &self.ice, self.cap);
+                p.next = Self::drain(p, &self.ice, self.cap, now, self.inst);
             }
         }
+        let inst = self.inst;
         self.peers.retain(|p| {
-            !p.dead
-                && p.rtc.is_alive()
-                && p.disconnected
-                    .is_none_or(|at| now.saturating_duration_since(at) < RECONNECT_AFTER)
+            let timed_out = p
+                .disconnected
+                .is_some_and(|at| now.saturating_duration_since(at) >= RECONNECT_AFTER);
+            let alive = p.rtc.is_alive();
+            let keep = !p.dead && alive && !timed_out;
+            if !keep {
+                let reason = if p.dead {
+                    "dead"
+                } else if !alive {
+                    "not_alive"
+                } else {
+                    "reconnect_timeout"
+                };
+                diag::log(
+                    inst,
+                    "peer_drop",
+                    json!({
+                        "id": p.id,
+                        "kind": if p.web { "web" } else { "plugin" },
+                        "live": p.live,
+                        "reason": reason,
+                        "txPkts": p.tx_pkts,
+                        "rxPkts": p.voice.rx_pkts,
+                        "iceDrops": p.metrics.ice_drops,
+                        "txErrs": p.metrics.tx_errs,
+                    }),
+                );
+            }
+            keep
         });
     }
 
-    fn drain(p: &mut Peer, ice: &Ice, cap: u32) -> Instant {
+    fn drain(p: &mut Peer, ice: &Ice, cap: u32, now: Instant, inst: u64) -> Instant {
         let max_est = bwe_target(MAX_BPS, p.frame_samples());
-        let (live, dead, voice, estimate, disconnected) = (
+        let id = p.id.as_str();
+        let kind = if p.web { "web" } else { "plugin" };
+        let (live, dead, voice, estimate, disconnected, metrics) = (
             &mut p.live,
             &mut p.dead,
             &mut p.voice,
             &mut p.estimate,
             &mut p.disconnected,
+            &mut p.metrics,
         );
         let next = drain(&mut p.rtc, ice, |e| match e {
-            Event::Connected => *live = true,
+            Event::Connected => {
+                *live = true;
+                diag::log(
+                    inst,
+                    "ice_state",
+                    json!({"id": id, "kind": kind, "state": "dtls_connected"}),
+                );
+            }
             Event::MediaData(m) => voice.push(&m.data, m.time.numer()),
             Event::EgressBitrateEstimate(
                 BweKind::Twcc { estimate: b, .. } | BweKind::Remb { estimate: b, .. },
             ) => *estimate = b.as_u64().min(max_est) as u32,
-            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                disconnected.get_or_insert_with(Instant::now);
+            Event::IceConnectionStateChange(state) => {
+                match state {
+                    IceConnectionState::Disconnected => {
+                        if disconnected.is_none() {
+                            metrics.ice_drops = metrics.ice_drops.saturating_add(1);
+                        }
+                        disconnected.get_or_insert(now);
+                    }
+                    IceConnectionState::Connected | IceConnectionState::Completed => {
+                        *disconnected = None;
+                    }
+                    _ => {}
+                }
+                diag::log(
+                    inst,
+                    "ice_state",
+                    json!({"id": id, "kind": kind, "state": ice_state_name(state)}),
+                );
             }
-            Event::IceConnectionStateChange(
-                IceConnectionState::Connected | IceConnectionState::Completed,
-            ) => *disconnected = None,
+            Event::PeerStats(s) => metrics.on_peer_stats(&s),
+            Event::MediaEgressStats(s) => metrics.on_egress_stats(&s),
+            Event::MediaIngressStats(s) => metrics.on_ingress_stats(&s),
             _ => {}
         });
         *dead |= next.is_none();
         p.sync_red(cap);
-        next.unwrap_or_else(Instant::now)
+        next.unwrap_or(now)
     }
 
     /// What Opus encodes at for plugin peers, bits/s.
@@ -1153,10 +1348,11 @@ impl Host {
                     if w.write(PT, now, at, Arc::clone(&data)).is_ok() {
                         p.tx_pkts = p.tx_pkts.saturating_add(1);
                     } else {
+                        p.metrics.tx_errs = p.metrics.tx_errs.saturating_add(1);
                         p.dead = true;
                     }
                 }
-                p.next = Self::drain(p, &self.ice, self.cap);
+                p.next = Self::drain(p, &self.ice, self.cap, now, self.inst);
             }
         }
 
@@ -1207,16 +1403,17 @@ impl Host {
                     if w.write(PT, now, at, Arc::clone(&web_data)).is_ok() {
                         p.tx_pkts = p.tx_pkts.saturating_add(1);
                     } else {
+                        p.metrics.tx_errs = p.metrics.tx_errs.saturating_add(1);
                         p.dead = true;
                     }
                 }
-                p.next = Self::drain(p, &self.ice, self.cap);
+                p.next = Self::drain(p, &self.ice, self.cap, now, self.inst);
             }
         }
     }
 
-    /// Snapshot of host and per-peer link quality for signaling diagnostics.
-    pub fn link_stats(&mut self, rate: u32, lan_peers: usize) -> serde_json::Value {
+    /// Snapshot of host and per-peer link quality for local and signaling diagnostics.
+    pub fn link_stats(&mut self, rate: u32, lan_peers: usize, underruns: u64) -> serde_json::Value {
         let cap = self.cap.clamp(MIN_BPS, MAX_BPS);
         let plugin_gated = self.silent_frames >= GATE_AFTER_FRAMES;
         let web_gated = self.web_silent_frames >= GATE_AFTER_FRAMES;
@@ -1230,7 +1427,7 @@ impl Host {
                 let peak = std::mem::take(&mut p.voice.rx_peak);
                 let peak_pct = (peak.clamp(0.0, 1.0) * 100.0).round() as u32;
                 let buf_ms = (p.voice.playout.fill() as u64 * 1000) / 48_000;
-                serde_json::json!({
+                json!({
                     "id": p.id,
                     "kind": if p.web { "web" } else { "plugin" },
                     "live": p.live,
@@ -1242,10 +1439,20 @@ impl Host {
                     "peakPct": peak_pct,
                     "bufMs": buf_ms,
                     "underruns": p.voice.playout.underruns,
+                    "rttMs": p.metrics.rtt_ms,
+                    "egressLossPct": p.metrics.egress_loss_pct,
+                    "remoteLost": p.metrics.remote_lost,
+                    "lostFrames": p.voice.decode.lost_frames,
+                    "lossEvents": p.voice.decode.loss_events,
+                    "lateDrops": p.voice.decode.late_drops,
+                    "decodeErrs": p.voice.decode.decode_errs,
+                    "dtxGaps": p.voice.decode.dtx_gaps,
+                    "iceDrops": p.metrics.ice_drops,
+                    "txErrs": p.metrics.tx_errs,
                 })
             })
             .collect();
-        serde_json::json!({
+        json!({
             "t": "link",
             "ver": env!("CARGO_PKG_VERSION"),
             "os": std::env::consts::OS,
@@ -1257,6 +1464,8 @@ impl Host {
             "webGated": web_gated,
             "live": live,
             "lanPeers": lan_peers,
+            "underruns": underruns,
+            "udpSendErrs": self.ice.send_errs(),
             "peers": peers,
         })
     }
@@ -1265,6 +1474,7 @@ impl Host {
 /// Join over the internet: one Rtc, answering the host's offer, with full
 /// upstream BWE, RFC 2198 RED, 5 ms CELT upstream frames, and dual-sided UPnP/PCP.
 pub struct Guest {
+    inst: u64,
     ice: Ice,
     rtc: Option<(Rtc, Instant)>,
     mid: Option<Mid>,
@@ -1276,8 +1486,11 @@ pub struct Guest {
     decode: Decode,
     down: Option<((u32, u32), Resample)>,
     out: Vec<f32>,
+    pending_rx: Vec<(Arc<[u8]>, u64)>,
     pub last_audio: Option<Instant>,
     generation: Option<String>,
+    ever_connected: bool,
+    dead: bool,
     disconnected: Option<Instant>,
     silent_frames: u32,
     cap: u32,
@@ -1286,6 +1499,7 @@ pub struct Guest {
     tx_pkts: u64,
     rx_pkts: u64,
     rx_peak: f32,
+    metrics: LinkMetrics,
 }
 
 impl Guest {
@@ -1293,6 +1507,7 @@ impl Guest {
         let mut enc = OpusEncoder::new(48_000, CHANNELS, Application::RestrictedLowDelay).ok()?;
         enc.bitrate_bps = MAX_BPS as i32;
         Some(Self {
+            inst: diag::next_instance(),
             ice: Ice::open(map)?,
             rtc: None,
             mid: None,
@@ -1304,8 +1519,11 @@ impl Guest {
             decode: Decode::new()?,
             down: None,
             out: Vec::new(),
+            pending_rx: Vec::new(),
             last_audio: None,
             generation: None,
+            ever_connected: false,
+            dead: false,
             disconnected: None,
             silent_frames: 0,
             cap: MAX_BPS,
@@ -1314,7 +1532,13 @@ impl Guest {
             tx_pkts: 0,
             rx_pkts: 0,
             rx_peak: 0.0,
+            metrics: LinkMetrics::default(),
         })
+    }
+
+    /// Bind this guest to the owning session's diagnostic instance ID.
+    pub fn set_inst(&mut self, inst: u64) {
+        self.inst = inst;
     }
 
     pub fn offer(&mut self, sdp: &str, now: Instant) -> Option<String> {
@@ -1339,9 +1563,12 @@ impl Guest {
             .lines()
             .find_map(|l| l.strip_prefix("a=ice-ufrag:"))
             .map(|s| s.trim().to_owned());
+        self.ever_connected = false;
+        self.dead = false;
         self.disconnected = None;
         self.silent_frames = 0;
         self.last_audio = None;
+        self.pending_rx.clear();
         self.decode = Decode::new()?;
         self.send_pcm.clear();
         self.time = 0;
@@ -1350,6 +1577,7 @@ impl Guest {
         self.tx_pkts = 0;
         self.rx_pkts = 0;
         self.rx_peak = 0.0;
+        self.metrics = LinkMetrics::default();
         Some(patch_opus_sdp(&answer.to_sdp_string(), true))
     }
 
@@ -1363,18 +1591,93 @@ impl Guest {
         }
     }
 
+    fn drain_rtc(&mut self, now: Instant) {
+        let Some((rtc, next)) = self.rtc.as_mut() else {
+            return;
+        };
+        let max_est = bwe_target(MAX_BPS, FRAME_PLUGIN);
+        let inst = self.inst;
+        let packets = &mut self.pending_rx;
+        let disconnected = &mut self.disconnected;
+        let ever_connected = &mut self.ever_connected;
+        let estimate = &mut self.estimate;
+        let metrics = &mut self.metrics;
+        let drained = drain(rtc, &self.ice, |e| match e {
+            Event::Connected => {
+                *ever_connected = true;
+                diag::log(
+                    inst,
+                    "ice_state",
+                    json!({"role": "guest", "state": "dtls_connected"}),
+                );
+            }
+            Event::MediaData(m) => packets.push((m.data, m.time.numer())),
+            Event::EgressBitrateEstimate(
+                BweKind::Twcc { estimate: b, .. } | BweKind::Remb { estimate: b, .. },
+            ) => *estimate = b.as_u64().min(max_est) as u32,
+            Event::IceConnectionStateChange(state) => {
+                match state {
+                    IceConnectionState::Disconnected => {
+                        if disconnected.is_none() {
+                            metrics.ice_drops = metrics.ice_drops.saturating_add(1);
+                        }
+                        disconnected.get_or_insert(now);
+                    }
+                    IceConnectionState::Connected | IceConnectionState::Completed => {
+                        *ever_connected = true;
+                        *disconnected = None;
+                    }
+                    _ => {}
+                }
+                diag::log(
+                    inst,
+                    "ice_state",
+                    json!({"role": "guest", "state": ice_state_name(state)}),
+                );
+            }
+            Event::PeerStats(s) => metrics.on_peer_stats(&s),
+            Event::MediaEgressStats(s) => metrics.on_egress_stats(&s),
+            Event::MediaIngressStats(s) => metrics.on_ingress_stats(&s),
+            _ => {}
+        });
+        match drained {
+            Some(t) => *next = t,
+            None => {
+                self.dead = true;
+                *next = now;
+            }
+        }
+        self.sync_red();
+    }
+
     pub fn close(&mut self) {
         self.rtc = None;
         self.mid = None;
         self.last_audio = None;
+        self.ever_connected = false;
+        self.dead = false;
         self.disconnected = None;
+        self.pending_rx.clear();
         self.tx_pkts = 0;
         self.rx_pkts = 0;
         self.rx_peak = 0.0;
+        self.metrics = LinkMetrics::default();
     }
 
     pub fn live(&self) -> bool {
         self.rtc.as_ref().is_some_and(|(rtc, _)| rtc.is_connected())
+    }
+
+    /// True once WebRTC has connected and has not been torn down — stays true
+    /// through transient ICE `Disconnected` recovery so a signaling reconnect
+    /// does not abort recovery.
+    pub fn has_session(&self) -> bool {
+        self.rtc.is_some() && self.ever_connected
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_disconnect_for_test(&mut self) {
+        self.disconnected = Some(Instant::now() - RECONNECT_AFTER);
     }
 
     pub fn bitrate(&self) -> u32 {
@@ -1402,27 +1705,31 @@ impl Guest {
         if self.generation.as_deref() != Some(ufrag) {
             return;
         }
-        if let Some((rtc, next)) = self.rtc.as_mut()
+        if let Some((rtc, _)) = self.rtc.as_mut()
             && let Ok(c) = Candidate::from_sdp_string(candidate)
         {
             rtc.add_remote_candidate(c);
-            *next = drain(rtc, &self.ice, |_| {}).unwrap_or(*next);
+            self.drain_rtc(Instant::now());
         }
     }
 
     pub fn trickle(&mut self) -> Vec<(String, String)> {
         let candidates = self.ice.discoveries();
-        let (Some((rtc, next)), Some(ufrag)) = (self.rtc.as_mut(), self.generation.as_ref()) else {
+        let Some(ufrag) = self.generation.clone() else {
             return Vec::new();
         };
         let mut messages = Vec::new();
         for c in candidates {
-            if let Some(candidate) = rtc.add_local_candidate(c).map(Candidate::to_sdp_string) {
+            if let Some(candidate) = self
+                .rtc
+                .as_mut()
+                .and_then(|(rtc, _)| rtc.add_local_candidate(c).map(Candidate::to_sdp_string))
+            {
                 messages.push((candidate, ufrag.clone()));
             }
         }
         if !messages.is_empty() {
-            *next = drain(rtc, &self.ice, |_| {}).unwrap_or(*next);
+            self.drain_rtc(Instant::now());
         }
         messages
     }
@@ -1434,7 +1741,7 @@ impl Guest {
             return;
         }
         self.sync_red();
-        let (Some((rtc, next)), Some(mid)) = (self.rtc.as_mut(), self.mid) else {
+        let Some(mid) = self.mid else {
             return;
         };
         match resampler(&mut self.up, rate, 48_000) {
@@ -1457,7 +1764,9 @@ impl Guest {
                 0
             };
             let gated = self.silent_frames >= GATE_AFTER_FRAMES;
-            if gated != was {
+            if gated != was
+                && let Some((rtc, _)) = self.rtc.as_mut()
+            {
                 let want = if gated {
                     u64::from(MIN_BPS)
                 } else {
@@ -1468,15 +1777,23 @@ impl Guest {
             self.send_pcm.drain(..FRAME_PLUGIN * CHANNELS);
             let at = MediaTime::new(self.time, Frequency::FORTY_EIGHT_KHZ);
             self.time += FRAME_PLUGIN as u64;
-            if n > 0
-                && !gated
-                && let Some(w) = rtc.writer(mid)
-            {
+            if n > 0 && !gated {
                 let data: Arc<[u8]> = self.packet[..n].into();
-                if w.write(PT, now, at, data).is_ok() {
-                    self.tx_pkts = self.tx_pkts.saturating_add(1);
+                let wrote = self
+                    .rtc
+                    .as_mut()
+                    .and_then(|(rtc, _)| rtc.writer(mid).map(|w| w.write(PT, now, at, data)));
+                match wrote {
+                    Some(Ok(())) => {
+                        self.tx_pkts = self.tx_pkts.saturating_add(1);
+                        self.drain_rtc(now);
+                    }
+                    Some(Err(_)) => {
+                        self.metrics.tx_errs = self.metrics.tx_errs.saturating_add(1);
+                        self.dead = true;
+                    }
+                    None => {}
                 }
-                *next = drain(rtc, &self.ice, |_| {}).unwrap_or(*next);
             }
         }
     }
@@ -1484,51 +1801,69 @@ impl Guest {
     /// Network in, decoded audio out to `rx` at `rate`.
     /// Returns true when a failed connection needs a fresh hello.
     pub fn poll(&mut self, now: Instant, rate: u32, rx: &mut Producer<f32>) -> bool {
-        let Some((rtc, next)) = self.rtc.as_mut() else {
+        if self.rtc.is_none() {
             return false;
-        };
-        let mut packets = Vec::new();
-        let mut dead = false;
-        let disconnected = &mut self.disconnected;
-        let estimate = &mut self.estimate;
-        let max_est = bwe_target(MAX_BPS, FRAME_PLUGIN);
-        let mut on = |e| match e {
-            Event::MediaData(m) => packets.push((m.data, m.time.numer())),
-            Event::EgressBitrateEstimate(
-                BweKind::Twcc { estimate: b, .. } | BweKind::Remb { estimate: b, .. },
-            ) => *estimate = b.as_u64().min(max_est) as u32,
-            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                disconnected.get_or_insert(now);
-            }
-            Event::IceConnectionStateChange(
-                IceConnectionState::Connected | IceConnectionState::Completed,
-            ) => *disconnected = None,
-            _ => {}
-        };
+        }
         while let Some((local, from, n)) = self.ice.recv() {
             let Ok(r) = Receive::new(Protocol::Udp, from, local, &self.ice.buf[..n]) else {
                 continue;
             };
             let input = Input::Receive(now, r);
-            if rtc.accepts(&input) {
-                dead |= rtc.handle_input(input).is_err();
-                *next = drain(rtc, &self.ice, &mut on).unwrap_or(now);
+            let accepted = self.rtc.as_mut().is_some_and(|(rtc, _)| {
+                if rtc.accepts(&input) {
+                    if rtc.handle_input(input).is_err() {
+                        self.dead = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if accepted {
+                self.drain_rtc(now);
             }
         }
-        if now >= *next {
-            dead |= rtc.handle_input(Input::Timeout(now)).is_err();
-            *next = drain(rtc, &self.ice, &mut on).unwrap_or(now);
+        let due = self.rtc.as_ref().is_some_and(|(_, next)| now >= *next);
+        if due {
+            if let Some((rtc, _)) = self.rtc.as_mut()
+                && rtc.handle_input(Input::Timeout(now)).is_err()
+            {
+                self.dead = true;
+            }
+            self.drain_rtc(now);
         }
-        let retry = dead
-            || !rtc.is_alive()
-            || self
-                .disconnected
-                .is_some_and(|at| now.saturating_duration_since(at) >= RECONNECT_AFTER);
-        self.sync_red();
+        let alive = self.rtc.as_ref().is_some_and(|(rtc, _)| rtc.is_alive());
+        let timed_out = self
+            .disconnected
+            .is_some_and(|at| now.saturating_duration_since(at) >= RECONNECT_AFTER);
+        let retry = self.dead || !alive || timed_out;
         if retry {
+            let reason = if self.dead {
+                "dead"
+            } else if !alive {
+                "not_alive"
+            } else {
+                "reconnect_timeout"
+            };
+            diag::log(
+                self.inst,
+                "guest_retry",
+                json!({
+                    "reason": reason,
+                    "everConnected": self.ever_connected,
+                    "txPkts": self.tx_pkts,
+                    "rxPkts": self.rx_pkts,
+                    "iceDrops": self.metrics.ice_drops,
+                    "txErrs": self.metrics.tx_errs,
+                }),
+            );
             self.rtc = None;
             self.last_audio = None;
+            self.ever_connected = false;
+            self.dead = false;
+            self.disconnected = None;
         }
+        let packets = std::mem::take(&mut self.pending_rx);
         for (p, time) in packets {
             let pcm = self.decode.run(&p, time);
             if pcm.is_empty() {
@@ -1551,8 +1886,14 @@ impl Guest {
         retry
     }
 
-    /// Snapshot of guest link quality for signaling diagnostics.
-    pub fn link_stats(&mut self, rate: u32, latency_frames: u32, lan: bool) -> serde_json::Value {
+    /// Snapshot of guest link quality for local and signaling diagnostics.
+    pub fn link_stats(
+        &mut self,
+        rate: u32,
+        latency_frames: u32,
+        underruns: u64,
+        lan: bool,
+    ) -> serde_json::Value {
         let cap = self.cap.clamp(MIN_BPS, MAX_BPS);
         let live = self.live();
         let gated = self.silent_frames >= GATE_AFTER_FRAMES;
@@ -1563,7 +1904,7 @@ impl Guest {
         } else {
             0
         };
-        serde_json::json!({
+        json!({
             "t": "link",
             "ver": env!("CARGO_PKG_VERSION"),
             "os": std::env::consts::OS,
@@ -1578,6 +1919,19 @@ impl Guest {
             "rxPkts": self.rx_pkts,
             "peakPct": peak_pct,
             "bufMs": buf_ms,
+            "underruns": underruns,
+            "rttMs": self.metrics.rtt_ms,
+            "egressLossPct": self.metrics.egress_loss_pct,
+            "ingressLossPct": self.metrics.ingress_loss_pct,
+            "remoteLost": self.metrics.remote_lost,
+            "lostFrames": self.decode.lost_frames,
+            "lossEvents": self.decode.loss_events,
+            "lateDrops": self.decode.late_drops,
+            "decodeErrs": self.decode.decode_errs,
+            "dtxGaps": self.decode.dtx_gaps,
+            "iceDrops": self.metrics.ice_drops,
+            "txErrs": self.metrics.tx_errs,
+            "udpSendErrs": self.ice.send_errs(),
             "lan": lan,
         })
     }
@@ -1685,7 +2039,7 @@ mod tests {
                     let p = &mut host.peers[0];
                     if *now >= p.next {
                         let _ = p.rtc.handle_input(Input::Timeout(*now));
-                        p.next = Host::drain(p, &host.ice, host.cap);
+                        p.next = Host::drain(p, &host.ice, host.cap, *now, host.inst);
                     }
                     while let Some((local, from, n)) = guest.ice.recv() {
                         // RFC 7983 / RFC 5761: RTP packets have version=2 (128..=191) and PT outside RTCP 64..=95.
@@ -1716,7 +2070,7 @@ mod tests {
                             let input = Input::Receive(*now, r);
                             if p.rtc.accepts(&input) {
                                 let _ = p.rtc.handle_input(input);
-                                p.next = Host::drain(p, &host.ice, host.cap);
+                                p.next = Host::drain(p, &host.ice, host.cap, *now, host.inst);
                             }
                         }
                     }
@@ -2269,13 +2623,19 @@ mod tests {
         host.peers[0].tx_pkts = 120;
         host.peers[0].voice.rx_pkts = 80;
         host.peers[0].voice.rx_peak = 0.5;
-        let stats = host.link_stats(48_000, 1);
+        host.peers[0]
+            .metrics
+            .record_rtt(Some(Duration::from_millis(42)));
+        host.peers[0].metrics.record_egress_loss(Some(0.015));
+        host.peers[0].metrics.record_egress_loss(None);
+        let stats = host.link_stats(48_000, 1, 3);
         assert_eq!(stats["t"], "link");
         assert_eq!(stats["ver"], env!("CARGO_PKG_VERSION"));
         assert_eq!(stats["os"], std::env::consts::OS);
         assert_eq!(stats["capKbps"], 192);
         assert_eq!(stats["lanPeers"], 1);
         assert_eq!(stats["live"], 1);
+        assert_eq!(stats["underruns"], 3);
         let peers = stats["peers"].as_array().unwrap();
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[0]["id"], "42");
@@ -2283,8 +2643,10 @@ mod tests {
         assert_eq!(peers[0]["txPkts"], 120);
         assert_eq!(peers[0]["rxPkts"], 80);
         assert_eq!(peers[0]["peakPct"], 50);
+        assert_eq!(peers[0]["rttMs"], 42);
+        assert_eq!(peers[0]["egressLossPct"], 1.5);
         // Peak resets after reporting so silent intervals read 0.
-        assert_eq!(host.link_stats(48_000, 1)["peers"][0]["peakPct"], 0);
+        assert_eq!(host.link_stats(48_000, 1, 3)["peers"][0]["peakPct"], 0);
 
         let mut guest = Guest::new(false).unwrap();
         guest.set_cap(510_000);
@@ -2292,7 +2654,7 @@ mod tests {
         guest.tx_pkts = 10;
         guest.rx_pkts = 25;
         guest.rx_peak = 0.25;
-        let g = guest.link_stats(48_000, 960, false);
+        let g = guest.link_stats(48_000, 960, 2, false);
         assert_eq!(g["t"], "link");
         assert_eq!(g["ver"], env!("CARGO_PKG_VERSION"));
         assert_eq!(g["capKbps"], 510);
@@ -2300,6 +2662,31 @@ mod tests {
         assert_eq!(g["rxPkts"], 25);
         assert_eq!(g["peakPct"], 25);
         assert_eq!(g["bufMs"], 20);
-        assert_eq!(guest.link_stats(48_000, 960, false)["peakPct"], 0);
+        assert_eq!(g["underruns"], 2);
+        assert_eq!(guest.link_stats(48_000, 960, 2, false)["peakPct"], 0);
+    }
+
+    #[test]
+    fn decode_tracks_packet_loss_late_drops_and_dtx_gaps_separately() {
+        let mut enc = OpusEncoder::new(48_000, CHANNELS, Application::RestrictedLowDelay).unwrap();
+        let mut dec = Decode::new().unwrap();
+        let pcm = vec![0.1_f32; FRAME_PLUGIN * CHANNELS];
+        let mut pkt = vec![0u8; 512];
+        let n = enc.encode(&pcm, FRAME_PLUGIN, &mut pkt).unwrap();
+        let pkt = &pkt[..n];
+
+        assert!(!dec.run(pkt, 0).is_empty());
+        // Duplicate / out-of-order late packet.
+        assert!(dec.run(pkt, 0).is_empty());
+        assert_eq!(dec.late_drops, 1);
+        // 2 missing 5 ms frames (480 samples) -> PLC loss event.
+        let out = dec.run(pkt, 3 * FRAME_PLUGIN as u64);
+        assert_eq!(out.len(), 3 * FRAME_PLUGIN * CHANNELS);
+        assert_eq!(dec.loss_events, 1);
+        assert_eq!(dec.lost_frames, 2);
+        // Long silence/DTX gap (> 60 ms) does not count as packet loss.
+        assert!(!dec.run(pkt, 10_000).is_empty());
+        assert_eq!(dec.dtx_gaps, 1);
+        assert_eq!(dec.loss_events, 1);
     }
 }

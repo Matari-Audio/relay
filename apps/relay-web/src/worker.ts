@@ -78,9 +78,9 @@ const flatScalars = (obj: unknown, maxKeys: number, reserved?: Set<string>): Msg
 
 // Sanitize a plugin's periodic link-quality report: flat metrics + bounded peer summaries (host only).
 const sanitizeLink = (msg: Msg, allowPeers: boolean): Msg => {
-  const out = flatScalars(msg, 32, RESERVED_LINK_KEYS);
+  const out = flatScalars(msg, 48, RESERVED_LINK_KEYS);
   if (allowPeers && Array.isArray(msg.peers)) {
-    out.peers = msg.peers.slice(0, MAX_PEERS).map((p) => flatScalars(p, 16));
+    out.peers = msg.peers.slice(0, MAX_PEERS).map((p) => flatScalars(p, 28));
   }
   return out;
 };
@@ -264,8 +264,9 @@ export class Room extends DurableObject<Env> {
       do {
         id = crypto.getRandomValues(new Uint32Array(1))[0];
       } while (id === 0 || this.ctx.getWebSockets(`id:${id}`).length > 0);
+      const hintKind = automatic || url.searchParams.get("kind") === "plugin" ? "plugin" : undefined;
       tags = ["peer", `id:${id}`];
-      tag = { role: "peer", id, ...(who ? { who } : {}) };
+      tag = { role: "peer", id, ...(hintKind ? { kind: hintKind } : {}), ...(who ? { who } : {}) };
     }
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, tags);
@@ -403,7 +404,7 @@ export class Room extends DurableObject<Env> {
   }
 
   async webSocketError(ws: WebSocket) {
-    this.gone(ws);
+    this.gone(ws, 1006);
   }
 
   gone(ws: WebSocket, code?: number) {
@@ -426,7 +427,7 @@ export class Room extends DurableObject<Env> {
         host: !!this.host(),
         peers: this.peers(ws).length,
       });
-      send(this.host(), { t: "leave", id: tag.id });
+      send(this.host(), { t: "leave", id: tag.id, ...(code !== undefined ? { code } : {}) });
       if (tag.in) this.roster();
     } else if (tag?.role === "host" && !this.host(ws)) {
       this.log("leave", {

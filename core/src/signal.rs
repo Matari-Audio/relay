@@ -8,11 +8,17 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
+use tungstenite::protocol::CloseFrame;
+use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Error, Message};
 
-const PING_EVERY: Duration = Duration::from_secs(30);
-const PONG_TIMEOUT: Duration = Duration::from_secs(10);
+use crate::diag;
+
+const PING_EVERY: Duration = Duration::from_secs(25);
+const PONG_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_STAGGER: Duration = Duration::from_millis(250);
+const MAX_EINTR_RETRIES: usize = 8;
 
 pub enum Msg {
     /// Connected (again). The object's `ice` message follows.
@@ -30,13 +36,13 @@ pub struct Signal {
 
 impl Signal {
     /// `path` is `/<slug>/host?key=…` or `/<slug>/peer`.
-    pub fn connect(site: &str, path: &str) -> Self {
+    pub fn connect(site: &str, path: &str, inst: u64) -> Self {
         let (out, out_rx) = mpsc::channel();
         let (in_tx, inbox) = mpsc::channel();
         let (site, url) = (site.to_owned(), format!("wss://{site}{path}"));
         let _ = thread::Builder::new()
             .name("relay-signal".into())
-            .spawn(move || run(&site, &url, &out_rx, &in_tx));
+            .spawn(move || run(&site, &url, inst, &out_rx, &in_tx));
         Self { out, inbox }
     }
 
@@ -45,56 +51,181 @@ impl Signal {
     }
 }
 
-fn run(site: &str, url: &str, out: &Receiver<String>, inbox: &Sender<Msg>) {
+fn send_retry(ws: &mut Ws, msg: Message) -> Result<(), Error> {
+    for _ in 0..MAX_EINTR_RETRIES {
+        match ws.send(msg.clone()) {
+            Ok(()) => return Ok(()),
+            Err(Error::Io(ref e)) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    ws.send(msg)
+}
+
+fn tcp_ref(ws: &Ws) -> Option<&TcpStream> {
+    match ws.get_ref() {
+        tungstenite::stream::MaybeTlsStream::Rustls(s) => Some(&s.sock),
+        tungstenite::stream::MaybeTlsStream::Plain(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn run(site: &str, url: &str, inst: u64, out: &Receiver<String>, inbox: &Sender<Msg>) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        if let Some(mut ws) = open(site, url) {
-            backoff = Duration::from_secs(1);
-            if inbox.send(Msg::Up).is_err() {
-                return;
-            }
-            let mut ping = Instant::now();
-            let mut awaiting_pong: Option<Instant> = None;
-            loop {
-                match out.try_recv() {
-                    Ok(text) => {
-                        if ws.send(Message::text(text)).is_err() {
-                            break;
+        match open(site, url) {
+            Ok(mut ws) => {
+                backoff = Duration::from_secs(1);
+                let connected_at = Instant::now();
+                diag::log(inst, "signal_up", json!({"site": site}));
+                if inbox.send(Msg::Up).is_err() {
+                    return;
+                }
+                let mut ping = Instant::now();
+                let mut awaiting_pong: Option<Instant> = None;
+                let mut eintr_count: u32 = 0;
+                loop {
+                    match out.try_recv() {
+                        Ok(text) => {
+                            if let Err(e) = send_retry(&mut ws, Message::text(text)) {
+                                diag::log(
+                                    inst,
+                                    "signal_down",
+                                    json!({
+                                        "reason": "send_err",
+                                        "err": e.to_string(),
+                                        "upMs": connected_at.elapsed().as_millis() as u64,
+                                        "eintr": eintr_count,
+                                    }),
+                                );
+                                break;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        let _ = ws.close(None);
-                        let _ = ws.flush();
-                        return;
-                    }
-                    Err(TryRecvError::Empty) => {}
-                }
-                if awaiting_pong.is_some_and(|t| t.elapsed() >= PONG_TIMEOUT) {
-                    break;
-                }
-                if ping.elapsed() >= PING_EVERY {
-                    ping = Instant::now();
-                    awaiting_pong.get_or_insert(ping);
-                    if ws.send(Message::text("ping")).is_err() {
-                        break;
-                    }
-                }
-                match ws.read() {
-                    Ok(Message::Text(t)) => {
-                        awaiting_pong = None;
-                        if t.as_str() != "pong"
-                            && inbox.send(Msg::Text(t.as_str().to_owned())).is_err()
-                        {
+                        Err(TryRecvError::Disconnected) => {
+                            if let Some(tcp) = tcp_ref(&ws) {
+                                let _ = tcp.set_write_timeout(Some(Duration::from_millis(200)));
+                            }
+                            let _ = ws.close(Some(CloseFrame {
+                                code: CloseCode::Normal,
+                                reason: "stop".into(),
+                            }));
+                            let _ = ws.flush();
+                            diag::log(
+                                inst,
+                                "signal_down",
+                                json!({
+                                    "reason": "stopped",
+                                    "code": 1000,
+                                    "upMs": connected_at.elapsed().as_millis() as u64,
+                                    "eintr": eintr_count,
+                                }),
+                            );
                             return;
                         }
+                        Err(TryRecvError::Empty) => {}
                     }
-                    Ok(Message::Close(_)) => break,
-                    Ok(_) => {}
-                    Err(Error::Io(e))
-                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                    Err(_) => break,
+                    if awaiting_pong.is_some_and(|t| t.elapsed() >= PONG_TIMEOUT) {
+                        if let Some(tcp) = tcp_ref(&ws) {
+                            let _ = tcp.set_write_timeout(Some(Duration::from_millis(200)));
+                        }
+                        let _ = ws.close(Some(CloseFrame {
+                            code: CloseCode::Library(4002),
+                            reason: "pong-timeout".into(),
+                        }));
+                        let _ = ws.flush();
+                        diag::log(
+                            inst,
+                            "signal_down",
+                            json!({
+                                "reason": "pong_timeout",
+                                "code": 4002,
+                                "upMs": connected_at.elapsed().as_millis() as u64,
+                                "eintr": eintr_count,
+                            }),
+                        );
+                        break;
+                    }
+                    if ping.elapsed() >= PING_EVERY {
+                        ping = Instant::now();
+                        awaiting_pong.get_or_insert(ping);
+                        if let Err(e) = send_retry(&mut ws, Message::text("ping")) {
+                            diag::log(
+                                inst,
+                                "signal_down",
+                                json!({
+                                    "reason": "ping_send_err",
+                                    "err": e.to_string(),
+                                    "upMs": connected_at.elapsed().as_millis() as u64,
+                                    "eintr": eintr_count,
+                                }),
+                            );
+                            break;
+                        }
+                    }
+                    match ws.read() {
+                        Ok(Message::Text(t)) => {
+                            awaiting_pong = None;
+                            if t.as_str() != "pong"
+                                && inbox.send(Msg::Text(t.as_str().to_owned())).is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Ok(Message::Pong(_)) => {
+                            awaiting_pong = None;
+                        }
+                        Ok(Message::Close(frame)) => {
+                            let code = frame.as_ref().map(|f| u16::from(f.code));
+                            let close_reason = frame
+                                .as_ref()
+                                .map(|f| f.reason.as_str().to_owned())
+                                .unwrap_or_default();
+                            diag::log(
+                                inst,
+                                "signal_down",
+                                json!({
+                                    "reason": "remote_close",
+                                    "code": code,
+                                    "closeReason": close_reason,
+                                    "upMs": connected_at.elapsed().as_millis() as u64,
+                                    "eintr": eintr_count,
+                                }),
+                            );
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(Error::Io(e))
+                            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                        Err(Error::Io(e)) if e.kind() == ErrorKind::Interrupted => {
+                            eintr_count = eintr_count.saturating_add(1);
+                        }
+                        Err(e) => {
+                            diag::log(
+                                inst,
+                                "signal_down",
+                                json!({
+                                    "reason": "read_err",
+                                    "err": e.to_string(),
+                                    "upMs": connected_at.elapsed().as_millis() as u64,
+                                    "eintr": eintr_count,
+                                }),
+                            );
+                            break;
+                        }
+                    }
                 }
+            }
+            Err(err) => {
+                diag::log(
+                    inst,
+                    "signal_down",
+                    json!({
+                        "reason": "connect_failed",
+                        "err": err,
+                        "backoffMs": backoff.as_millis() as u64,
+                    }),
+                );
             }
         }
         if inbox.send(Msg::Down).is_err() {
@@ -152,23 +283,26 @@ fn connect<T: Send + 'static>(
     rx.into_iter().flatten().next()
 }
 
-fn open(site: &str, url: &str) -> Option<Ws> {
-    let addresses = (site, 443).to_socket_addrs().ok()?.collect();
+fn open(site: &str, url: &str) -> Result<Ws, String> {
+    let addresses = (site, 443)
+        .to_socket_addrs()
+        .map_err(|e| format!("dns: {e}"))?
+        .collect();
     let tcp = connect(addresses, |a| {
         TcpStream::connect_timeout(&a, Duration::from_secs(5)).ok()
-    })?;
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    tcp.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+    })
+    .ok_or_else(|| "tcp: connect failed".to_owned())?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("tcp_rto: {e}"))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("tcp_wto: {e}"))?;
     let _ = tcp.set_nodelay(true);
-    let (ws, _) = tungstenite::client_tls(url, tcp).ok()?;
+    let (ws, _) = tungstenite::client_tls(url, tcp).map_err(|e| format!("ws_tls: {e}"))?;
     // Short reads from here on so outgoing messages go out promptly.
-    let tcp = match ws.get_ref() {
-        tungstenite::stream::MaybeTlsStream::Rustls(s) => &s.sock,
-        tungstenite::stream::MaybeTlsStream::Plain(s) => s,
-        _ => return None,
-    };
-    tcp.set_read_timeout(Some(Duration::from_millis(20))).ok()?;
-    Some(ws)
+    let tcp = tcp_ref(&ws).ok_or_else(|| "tcp: unsupported stream".to_owned())?;
+    tcp.set_read_timeout(Some(Duration::from_millis(20)))
+        .map_err(|e| format!("tcp_poll_rto: {e}"))?;
+    Ok(ws)
 }
 
 #[cfg(test)]

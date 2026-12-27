@@ -172,7 +172,7 @@ it("tells the host when a peer leaves, and peers when the host leaves", async ()
   p.send({ t: "hello", kind: "web", auth: AUTH });
   const { id } = await h.next();
   p.ws.close(1000);
-  expect(await h.next()).toEqual({ t: "leave", id });
+  expect(await h.next()).toEqual({ t: "leave", id, code: 1000 });
   h.ws.close(1000);
   expect(await q.next()).toEqual({ t: "error", code: "no-host" });
 });
@@ -336,7 +336,31 @@ it("logs host version/os metadata on peer events and sanitizes link telemetry wi
       webKbps: 192,
       bad_key: "drop",
       nested: { secret: "drop" },
-      peers: [{ id: String(hello.id), kind: "plugin", live: true, opusKbps: 192, bad_nested: { x: 1 } }],
+      peers: [
+        {
+          id: String(hello.id),
+          kind: "plugin",
+          live: true,
+          estKbps: 510,
+          opusKbps: 192,
+          red: true,
+          txPkts: 100,
+          rxPkts: 95,
+          peakPct: 40,
+          bufMs: 12,
+          underruns: 0,
+          rttMs: 42,
+          egressLossPct: 0.5,
+          remoteLost: 2,
+          lostFrames: 1,
+          lossEvents: 1,
+          lateDrops: 0,
+          decodeErrs: 0,
+          iceDrops: 1,
+          txErrs: 0,
+          bad_nested: { x: 1 },
+        },
+      ],
     });
     // A second immediate host link within the 1 s cooldown is dropped without closing the socket.
     h.send({ t: "link", capKbps: 64 });
@@ -355,6 +379,18 @@ it("logs host version/os metadata on peer events and sanitizes link telemetry wi
       live: true,
       opusKbps: 192,
       rxPkts: 42,
+      underruns: 1,
+      rttMs: 55,
+      egressLossPct: 0.2,
+      ingressLossPct: 0.1,
+      remoteLost: 3,
+      lostFrames: 2,
+      lossEvents: 1,
+      lateDrops: 4,
+      decodeErrs: 0,
+      iceDrops: 1,
+      txErrs: 0,
+      udpSendErrs: 0,
       peers: [{ id: "spoof" }],
     });
     p.send({ t: "link", capKbps: 64, rxPkts: 99 });
@@ -378,7 +414,21 @@ it("logs host version/os metadata on peer events and sanitizes link telemetry wi
       who: { ver: "0.8.2", os: "linux" },
       capKbps: 192,
       webKbps: 192,
-      peers: [{ id: String(hello.id), kind: "plugin", live: true, opusKbps: 192 }],
+      peers: [
+        {
+          id: String(hello.id),
+          kind: "plugin",
+          live: true,
+          opusKbps: 192,
+          rttMs: 42,
+          egressLossPct: 0.5,
+          remoteLost: 2,
+          lostFrames: 1,
+          lossEvents: 1,
+          iceDrops: 1,
+          txErrs: 0,
+        },
+      ],
     });
     expect(hostLink.room).not.toBe("spoofed");
     expect(hostLink).not.toHaveProperty("bad_key");
@@ -396,6 +446,16 @@ it("logs host version/os metadata on peer events and sanitizes link telemetry wi
       hostInfo: { ver: "0.8.2", os: "linux" },
       capKbps: 510,
       rxPkts: 42,
+      underruns: 1,
+      rttMs: 55,
+      egressLossPct: 0.2,
+      ingressLossPct: 0.1,
+      remoteLost: 3,
+      lostFrames: 2,
+      lossEvents: 1,
+      lateDrops: 4,
+      iceDrops: 1,
+      udpSendErrs: 0,
     });
     expect(peerLink.room).not.toBe("fake");
     expect(peerLink).not.toHaveProperty("peers");
@@ -404,6 +464,14 @@ it("logs host version/os metadata on peer events and sanitizes link telemetry wi
     await h.next(); // leave
     const peerLeave = logged.find((e) => e.ev === "leave" && e.role === "peer" && e.id === hello.id);
     expect(peerLeave).toMatchObject({ who: { ver: "0.8.2", os: "windows" }, hostInfo: { ver: "0.8.2", os: "linux" } });
+    // A reconnecting live plugin peer (?kind=plugin) can still emit link telemetry without resending hello.
+    const p2 = await open(`/${r}/peer?kind=plugin&v=0.8.3&os=linux`);
+    await p2.next();
+    p2.send({ t: "link", capKbps: 510, dtxGaps: 3, rxPkts: 12 });
+    p2.ws.close(1000);
+    await p2.closed;
+    await h.next(); // leave for p2
+    expect(logged.some((e) => e.ev === "link" && e.role === "peer" && e.kind === "plugin" && e.dtxGaps === 3)).toBe(true);
     h.ws.close(1000);
     await h.closed;
   } finally {

@@ -72,11 +72,6 @@ test("early answers preserve candidate order, legacy relay gathering and stale-c
   current.connectionState = "connected";
   current.onconnectionstatechange();
   assert.equal(modern.timers.size, 0, "recovery cancels the replacement timer");
-  current.connectionState = "disconnected";
-  current.onconnectionstatechange();
-  [...modern.timers][0]();
-  await new Promise((done) => setImmediate(done));
-  assert.equal(modern.sent.at(-1).t, "hello", "persistent interruption requests a fresh offer");
   modern.conns[1].getStats = async () => new Map([
     ["transport", { type: "transport", selectedCandidatePairId: "pair" }],
     ["pair", { type: "candidate-pair", currentRoundTripTime: 0.023, localCandidateId: "local", remoteCandidateId: "remote" }],
@@ -92,6 +87,11 @@ test("early answers preserve candidate order, legacy relay gathering and stale-c
   assert.equal(diagnostics.localCandidate, "srflx");
   assert.equal(diagnostics.packetsReceived, 100, "reads the sound, not the host's empty probe stream");
   assert.equal(diagnostics.packetsLost, 2);
+  current.connectionState = "disconnected";
+  current.onconnectionstatechange();
+  [...modern.timers][0]();
+  await new Promise((done) => setImmediate(done));
+  assert.equal(modern.sent.at(-1).t, "hello", "persistent interruption requests a fresh offer");
 
   const legacy = page();
   await legacy.answer(false);
