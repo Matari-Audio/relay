@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.8.2 (2026-12-27)
+
+- improvement: Refined the docked status footer, top bar layout, and right-click parameter menu.
+
 ## 0.8.1 (2026-12-26)
 
 - improvement: Rebuilt the web player interface to match the RELAY plugin, with the MA | RELAY header, segmented Off/Live switch, stereo OUT meter with dB scale, and matching per-person mixer strips.
