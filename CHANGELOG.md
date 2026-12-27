@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.8.3 (2026-12-27)
+
+- improvement: Log host identity, plugin version, and plugin-to-host link quality diagnostics; guard browser stats against audio stream resets and report browser volume/mute state.
+- fix: Voices from the browser player no longer turn garbled for a moment in your DAW.
+
 ## 0.8.2 (2026-12-27)
 
 - improvement: Refined the docked status footer, top bar layout, and right-click parameter menu.
