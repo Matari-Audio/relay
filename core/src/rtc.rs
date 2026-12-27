@@ -831,6 +831,8 @@ pub struct Host {
     /// Silent 48 kHz frames in a row; at [`GATE_AFTER_FRAMES`] sending pauses.
     silent_frames: u32,
     web_silent_frames: u32,
+    /// Last signaling roster snapshot so newly-offered peers get their slot/name immediately.
+    roster: Vec<(String, usize, String)>,
 }
 
 impl Host {
@@ -868,6 +870,7 @@ impl Host {
             cap: MAX_BPS,
             silent_frames: 0,
             web_silent_frames: 0,
+            roster: Vec::new(),
         })
     }
 
@@ -898,9 +901,27 @@ impl Host {
     }
 
     /// A new peer said hello: its complete offer.
+    #[cfg(test)]
     pub fn offer(&mut self, id: &str, web: bool, now: Instant) -> Option<String> {
+        self.offer_named(id, web, "", now)
+    }
+
+    /// A new peer said hello with an optional display name: its complete offer.
+    pub fn offer_named(&mut self, id: &str, web: bool, name: &str, now: Instant) -> Option<String> {
         self.leave(id);
-        let slot = self.peers.len() + 1;
+        let (slot, initial_name) = self
+            .roster
+            .iter()
+            .find(|(rid, _, _)| rid == id)
+            .map(|(_, s, rname)| {
+                let picked = if !name.is_empty() {
+                    name
+                } else {
+                    rname.as_str()
+                };
+                ((*s).max(1), picked.to_owned())
+            })
+            .unwrap_or_else(|| (self.peers.len() + 1, name.to_owned()));
         let mut rtc = new_rtc(now, true);
         let frame = if web { FRAME_WEB } else { FRAME_PLUGIN };
         let target_bwe = bwe_target(self.cap, frame);
@@ -924,7 +945,7 @@ impl Host {
             id: id.to_owned(),
             web,
             slot,
-            name: String::new(),
+            name: initial_name,
             rtc,
             mid,
             pending: Some(pending),
@@ -1163,9 +1184,10 @@ impl Host {
 
     /// The worker's roster order is what browser listeners see on their page.
     pub fn roster(&mut self, slots: &[(String, usize, String)]) {
+        self.roster = slots.to_vec();
         for p in &mut self.peers {
             if let Some((_, slot, name)) = slots.iter().find(|(id, _, _)| id == &p.id) {
-                p.slot = *slot;
+                p.slot = (*slot).max(1);
                 p.name.clone_from(name);
             }
         }
@@ -1177,14 +1199,15 @@ impl Host {
             t.id.starts_with("lan:") || self.peers.iter().any(|p| p.live && p.id == t.id)
         });
         for p in self.peers.iter_mut().filter(|p| p.live) {
+            let slot = p.slot.max(1);
             let t = match talkers.iter_mut().find(|t| t.id == p.id) {
                 Some(t) => t,
                 None => {
                     talkers.push(Talker {
                         id: p.id.clone(),
-                        slot: p.slot,
+                        slot,
                         name: if p.name.is_empty() && !p.web {
-                            format!("Plugin {}", p.slot)
+                            format!("Plugin {slot}")
                         } else {
                             p.name.clone()
                         },
@@ -1198,9 +1221,9 @@ impl Host {
                     talkers.last_mut().unwrap()
                 }
             };
-            t.slot = p.slot;
+            t.slot = slot;
             t.name = if p.name.is_empty() && !p.web {
-                format!("Plugin {}", p.slot)
+                format!("Plugin {slot}")
             } else {
                 p.name.clone()
             };
@@ -2688,5 +2711,25 @@ mod tests {
         assert!(!dec.run(pkt, 10_000).is_empty());
         assert_eq!(dec.dtx_gaps, 1);
         assert_eq!(dec.loss_events, 1);
+    }
+
+    #[test]
+    fn host_offer_named_and_cached_roster_preserve_names_and_nonzero_slots() {
+        let now = Instant::now();
+        let mut host = Host::new(false).unwrap();
+        // Roster arrives before offer for peer "7", and peer "8" supplies name in hello.
+        host.roster(&[("7".into(), 0, "Lepepe67".into())]);
+        assert!(host.offer_named("7", true, "", now).is_some());
+        assert!(host.offer_named("8", true, "Andrew", now).is_some());
+        for p in &mut host.peers {
+            p.live = true;
+        }
+        let mut talkers = Vec::new();
+        host.sync_talkers(&mut talkers);
+        assert_eq!(talkers.len(), 2);
+        assert_eq!(talkers[0].name, "Lepepe67");
+        assert!(talkers[0].slot >= 1, "slot must never be 0");
+        assert_eq!(talkers[1].name, "Andrew");
+        assert!(talkers[1].slot >= 1, "slot must never be 0");
     }
 }

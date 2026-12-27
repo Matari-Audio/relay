@@ -165,6 +165,8 @@ struct Session {
     last_link_log: Option<Instant>,
     /// Last reported `(active_peers, lan_active)` signature for transition logging.
     last_link_sig: (usize, bool),
+    /// Join: latest room roster from signaling `(id, slot, name, is_plugin)` excluding self.
+    guest_roster: Vec<(String, usize, String, bool)>,
 }
 
 struct LanPeer {
@@ -321,6 +323,7 @@ impl Session {
             skip_lan_wait: false,
             last_link_log: None,
             last_link_sig: (0, false),
+            guest_roster: Vec::new(),
         })
     }
 
@@ -438,8 +441,10 @@ impl Session {
             Role::Share => {
                 self.peers.retain(|p| now - p.seen < PEER_TIMEOUT);
                 let mut talkers = shared.talkers.lock().unwrap();
-                // ponytail: wakes on sources joining or leaving only; a renamed source shows at the next wake.
-                let sources = talkers.len();
+                let before: Vec<(String, usize, String, bool)> = talkers
+                    .iter()
+                    .map(|t| (t.id.clone(), t.slot, t.name.clone(), t.plugin))
+                    .collect();
                 talkers.retain(|t| {
                     !t.id.starts_with("lan:")
                         || self.peers.iter().any(|p| t.id == format!("lan:{}", p.addr))
@@ -477,9 +482,12 @@ impl Session {
                 if self.rtc.is_none() {
                     talkers.retain(|t| t.id.starts_with("lan:"));
                 }
-                let resized = talkers.len() != sources;
+                let changed = talkers.len() != before.len()
+                    || talkers.iter().zip(&before).any(|(t, b)| {
+                        t.id != b.0 || t.slot != b.1 || t.name != b.2 || t.plugin != b.3
+                    });
                 drop(talkers);
-                if resized {
+                if changed {
                     shared.wake_ui();
                 }
                 if self.automatic
@@ -577,6 +585,48 @@ impl Session {
                 }
                 self.send(shared, tx, rx, now);
                 let active = internet || lan;
+                {
+                    let live_guest = self.guest.as_ref().is_some_and(Guest::has_session);
+                    if self.trouble == Some(Net::Denied) || (!self.up && !live_guest) {
+                        self.guest_roster.clear();
+                    }
+                    let mut talkers = shared.talkers.lock().unwrap();
+                    let before: Vec<(String, usize, String, bool)> = talkers
+                        .iter()
+                        .map(|t| (t.id.clone(), t.slot, t.name.clone(), t.plugin))
+                        .collect();
+                    talkers.retain(|t| self.guest_roster.iter().any(|(id, _, _, _)| id == &t.id));
+                    for (id, slot, name, plugin) in &self.guest_roster {
+                        match talkers.iter_mut().find(|t| &t.id == id) {
+                            Some(t) => {
+                                t.slot = *slot;
+                                t.name.clone_from(name);
+                                t.plugin = *plugin;
+                            }
+                            None => {
+                                talkers.push(Talker {
+                                    id: id.clone(),
+                                    slot: *slot,
+                                    name: name.clone(),
+                                    plugin: *plugin,
+                                    stereo: false,
+                                    active: false,
+                                    peak: [0.0; CHANNELS],
+                                    gain_db: 0.0,
+                                    muted: false,
+                                });
+                            }
+                        }
+                    }
+                    let changed = talkers.len() != before.len()
+                        || talkers.iter().zip(&before).any(|(t, b)| {
+                            t.id != b.0 || t.slot != b.1 || t.name != b.2 || t.plugin != b.3
+                        });
+                    drop(talkers);
+                    if changed {
+                        shared.wake_ui();
+                    }
+                }
                 self.report_link(shared, now, (usize::from(internet), lan), active, lan);
             }
             Role::Off | Role::Room => {}
@@ -650,6 +700,9 @@ impl Session {
                 Msg::Down => {
                     self.up = false;
                     self.trouble = Some(self.trouble.unwrap_or(Net::Offline));
+                    if !self.guest.as_ref().is_some_and(Guest::has_session) {
+                        self.guest_roster.clear();
+                    }
                     continue;
                 }
                 Msg::Text(t) => serde_json::from_str(&t).unwrap_or_default(),
@@ -762,10 +815,43 @@ impl Session {
                         .collect::<Vec<_>>();
                     h.roster(&slots);
                 }
+                ("roster", None, _)
+                    if self.role == Role::Join && self.trouble != Some(Net::Denied) =>
+                {
+                    let you = v["you"].as_u64();
+                    self.guest_roster = v["peers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .filter_map(|(slot, peer)| {
+                            let id = peer["id"].as_u64()?;
+                            if you == Some(id) {
+                                return None;
+                            }
+                            let kind = peer["kind"].as_str().unwrap_or("web");
+                            let raw_name = peer["name"].as_str().unwrap_or_default();
+                            let slot = slot.max(1);
+                            let (name, plugin) = match kind {
+                                "host" => ("Host".to_owned(), true),
+                                "plugin" => (
+                                    if raw_name.is_empty() {
+                                        format!("Plugin {slot}")
+                                    } else {
+                                        raw_name.to_owned()
+                                    },
+                                    true,
+                                ),
+                                _ => (raw_name.to_owned(), false),
+                            };
+                            Some((id.to_string(), slot, name, plugin))
+                        })
+                        .collect();
+                }
                 ("hello", Some(h), _) => {
                     let full = self.peers.len() + h.len() >= MAX_PEERS;
                     let offer = (s("auth") == auth && !full)
-                        .then(|| h.offer(&id, s("kind") == "web", now))
+                        .then(|| h.offer_named(&id, s("kind") == "web", s("name"), now))
                         .flatten();
                     signal.send(&match offer {
                         Some(sdp) => {
@@ -1659,5 +1745,99 @@ mod tests {
         let kbps = shared.bitrate.load(Relaxed) / 1000;
         eprintln!("talking {talking}, heard {heard} frames, rms {rms:.4}, opus {kbps} kbps");
         assert!(talking >= 1 && heard >= 44_100 && rms > 0.005);
+    }
+
+    #[test]
+    fn guest_session_populates_talkers_from_roster_and_wakes_ui_on_rename() {
+        let shared = Shared::new();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        *shared.ui_wake.lock().unwrap() = Some(Box::new(move || {
+            wakes_cb.fetch_add(1, Relaxed);
+        }));
+        shared.set_text(&shared.room, "roster-test");
+        let ((_, mut tx), (mut rx, _)) = crate::rings();
+
+        let mut join = Session::build(&shared, Role::Join, false).unwrap();
+        let (jout, _jfrom) = std::sync::mpsc::channel();
+        let (to_join, jinbox) = std::sync::mpsc::channel();
+        join.signal = Some(Signal {
+            out: jout,
+            inbox: jinbox,
+        });
+
+        to_join.send(Msg::Up).unwrap();
+        to_join
+            .send(Msg::Text(
+                json!({ "t": "ice", "role": "peer", "servers": [] }).to_string(),
+            ))
+            .unwrap();
+        to_join
+            .send(Msg::Text(
+                json!({
+                    "t": "roster",
+                    "you": 2,
+                    "peers": [
+                        {"id": 0, "kind": "host"},
+                        {"id": 1, "kind": "web", "name": "Andrew"},
+                        {"id": 2, "kind": "plugin"},
+                    ]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let before_wakes = wakes.load(Relaxed);
+        join.step(&shared, &mut tx, &mut rx);
+        {
+            let talkers = shared.talkers.lock().unwrap();
+            assert_eq!(talkers.len(), 2, "excludes self (id=2)");
+            assert_eq!(talkers[0].name, "Host");
+            assert!(talkers[0].plugin);
+            assert_eq!(talkers[1].name, "Andrew");
+            assert!(!talkers[1].plugin);
+        }
+        assert!(
+            wakes.load(Relaxed) > before_wakes,
+            "roster arrival must wake UI"
+        );
+
+        // Rename existing member without changing count -> must STILL wake UI!
+        let before_rename = wakes.load(Relaxed);
+        to_join
+            .send(Msg::Text(
+                json!({
+                    "t": "roster",
+                    "you": 2,
+                    "peers": [
+                        {"id": 0, "kind": "host"},
+                        {"id": 1, "kind": "web", "name": "Lepepe67"},
+                        {"id": 2, "kind": "plugin"},
+                    ]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        join.step(&shared, &mut tx, &mut rx);
+        {
+            let talkers = shared.talkers.lock().unwrap();
+            assert_eq!(talkers[1].name, "Lepepe67");
+        }
+        assert!(
+            wakes.load(Relaxed) > before_rename,
+            "rename must wake 0-Hz idle UI even when talker count is unchanged"
+        );
+
+        // Signaling down with no live WebRTC session clears stale guest talkers and wakes UI.
+        let before_down = wakes.load(Relaxed);
+        to_join.send(Msg::Down).unwrap();
+        join.step(&shared, &mut tx, &mut rx);
+        assert!(
+            shared.talkers.lock().unwrap().is_empty(),
+            "offline guest with no live session must not keep stale talkers"
+        );
+        assert!(
+            wakes.load(Relaxed) > before_down,
+            "clearing talkers must wake UI"
+        );
     }
 }

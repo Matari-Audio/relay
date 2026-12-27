@@ -18,7 +18,7 @@ pub fn compact_col(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
     container::group(t, children)
 }
 
-/// Tight strip of return-source controls (`strip_w` cadence), borderless recessed plane.
+/// Tight strip of return-source controls, borderless recessed plane.
 #[must_use]
 pub fn strip_frame(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
     let inner = container::strip_nowrap(t, children)
@@ -61,12 +61,6 @@ pub fn meters_w(t: &Tokens) -> f32 {
 #[must_use]
 pub fn scale_w(t: &Tokens) -> f32 {
     t.size.control
-}
-
-/// The width of one return-source strip: its name rail, its meter, the gap and padding.
-#[must_use]
-pub fn strip_w(t: &Tokens) -> f32 {
-    t.size.line + morf_kit_data::stereo_w(t) + t.space.hair * 2.0 + t.space.xxs * 4.0
 }
 
 #[cfg(test)]

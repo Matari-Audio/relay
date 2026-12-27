@@ -34,18 +34,20 @@ icon buttons rendered with `s2_glyph`.
 ## Editor
 
 - **Top bar (`plugin_shell(...).top(bar).seams()`):** `MA | RELAY` wordmark
-  (`matari::title`, opens About) and `Off | Connect / Live` neutral switch on
-  the left; audio sources button (when hosting) and Settings gear on the right.
-- **Stage (`440×156` design canvas, opened at `616×218` = `1.4×`, drag-to-scale
-  with locked `110:39` aspect ratio up to `1760×624` = `4×`):** room, password,
+  (`matari::title`, opens About), `Off | Connect / Live` neutral switch, and the
+  always-present microphone / room sources toggle on the left; Settings gear on
+  the right.
+- **Stage (`440×220` design canvas, opened at `616×308` = `1.4×`, drag-to-scale
+  with locked `2:1` aspect ratio up to `1760×880` = `4×`):** room, password,
   listen link, and live status on the left; IN and OUT L/R meters with square
   gain handles and solid tonal mute/thru buttons on the right.
 - **Shell modals:** About, Settings, and Diagnostics open in a native OS
   floating popup window when supported, falling back automatically to the
   centered in-window overlay.
-- **Audio sources panel:** When hosting, the speaker button toggles horizontal
-  return-source strips with live L/R meters, gain faders (-24…+12 dB), and
-  tonal mute buttons.
+- **Audio sources panel:** Always reachable from the top-bar microphone button.
+  When hosting, it shows horizontal scrollable return-source strips with full
+  user names, live L/R meters, gain faders (-24…+12 dB), and tonal mute buttons;
+  when joined as a guest, it shows the room roster and participants.
 
 ## Browser listen page
 

@@ -35,13 +35,13 @@ use relay_design::icon::{
     SPEAKER_OFF, THRU, WIFI,
 };
 use relay_design::tokens;
-pub(crate) use relay_design::{DESIGN_SIZE, MAX_SIZE, MIN_SIZE, SIZE};
+pub(crate) use relay_design::{ASPECT_RATIO, DESIGN_SIZE, MAX_SIZE, MIN_SIZE, SIZE};
 
 use crate::{P, RelayParams};
 
 pub(crate) const HOST_BOUNDS: HostBounds = HostBounds::new(DESIGN_SIZE, MIN_SIZE)
     .with_max(MAX_SIZE)
-    .with_aspect_ratio(DESIGN_SIZE.0, DESIGN_SIZE.1)
+    .with_aspect_ratio(ASPECT_RATIO.0, ASPECT_RATIO.1)
     .with_fit_scale(4.0);
 
 const REPO_URL: &str = "https://github.com/Matari-Audio/relay";
@@ -207,7 +207,6 @@ struct Local {
     show_address: bool,
     copied: CopyFlash,
     live: bool,
-    mic_scroll: usize,
 }
 
 pub(crate) struct Relay {
@@ -595,27 +594,27 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     v.local.live = live;
 
     let sources = shared.talkers.lock().unwrap().len();
-    let talk = (picked == 1).then(|| {
-        if activated(ui, "mics") {
-            v.local.mic_panel = !v.local.mic_panel;
-            if v.local.mic_panel {
-                v.shell.shell().close();
-            }
+    if activated(ui, "mics") {
+        v.local.mic_panel = !v.local.mic_panel;
+        if v.local.mic_panel {
+            v.shell.shell().close();
         }
-        let b = button(ui, t, "mics", "Audio source levels")
-            .variant(if v.local.mic_panel {
-                Variant::Solid
-            } else {
-                Variant::Soft
-            })
-            .tone(if v.local.mic_panel {
-                Tone::Accent
-            } else {
-                Tone::Ink
-            });
-        let el = if sources > 0 {
-            let ink = b.ink();
-            b.content(container::strip_nowrap(
+    }
+    let talk_btn = button(ui, t, "mics", "Audio source levels")
+        .variant(if v.local.mic_panel {
+            Variant::Solid
+        } else {
+            Variant::Soft
+        })
+        .tone(if v.local.mic_panel {
+            Tone::Accent
+        } else {
+            Tone::Ink
+        });
+    let talk = if sources > 0 {
+        let ink = talk_btn.ink();
+        talk_btn
+            .content(container::strip_nowrap(
                 t,
                 [
                     s2_glyph(t, MIC, ink, t.size.icon),
@@ -623,12 +622,12 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
                 ],
             ))
             .el()
-        } else {
-            b.picture(t.size.control, |t, ink| s2_glyph(t, MIC, ink, t.size.icon))
-                .el()
-        };
-        el.tip("Audio source levels")
-    });
+    } else {
+        talk_btn
+            .picture(t.size.control, |t, ink| s2_glyph(t, MIC, ink, t.size.icon))
+            .el()
+    }
+    .tip("Audio source levels");
 
     let (title, about_clicked) = matari::title(ui, t, "shell::brand", "RELAY");
     if about_clicked {
@@ -649,15 +648,15 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
     if settings_btn.clicked() {
         v.toggle_shell(ShellModal::Settings);
     }
-    let mut top_start = Vec::with_capacity(3);
-    top_start.push(title);
-    top_start.push(mode_switch.el);
-    top_start.extend(talk);
-    let top_bar = container::bar(t, top_start, [settings_btn.el().tip("Settings")])
-        .pad((t.space.l, t.space.s));
+    let top_bar = container::bar(
+        t,
+        [title, mode_switch.el, talk],
+        [settings_btn.el().tip("Settings")],
+    )
+    .pad((t.space.l, t.space.s));
 
-    let body = if picked == 1 && v.local.mic_panel {
-        microphones(ui, t, v)
+    let body = if v.local.mic_panel {
+        microphones(ui, t, v, picked)
     } else {
         let status_row = container::strip_nowrap(
             t,
@@ -698,43 +697,43 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         .el(ui, t)
 }
 
-fn microphones(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
+fn microphones(ui: &mut Ui, t: &Tokens, v: &mut Relay, picked: usize) -> El {
     let shared = Arc::clone(&v.shared);
     let mut talkers = shared.talkers.lock().unwrap();
     let now = Instant::now();
     let dt = now.duration_since(v.last).as_secs_f32().min(0.1);
     v.mic_rails
         .retain(|id, _| talkers.iter().any(|tk| &tk.id == id));
-    let (gap, strip_w) = (t.space.xxs, relay_design::strip_w(t));
-    let visible = ((ui.rect("microphones").map_or(f32::INFINITY, |r| r.w) + gap) / (strip_w + gap))
-        .floor()
-        .max(1.0) as usize;
-    let wheel = ui.wheel_over("microphones");
-    let delta = if wheel.y.abs() > wheel.x.abs() {
-        wheel.y
-    } else {
-        wheel.x
-    };
-    let scroll = &mut v.local.mic_scroll;
-    *scroll = if delta > 0.0 {
-        scroll.saturating_add(1)
-    } else if delta < 0.0 {
-        scroll.saturating_sub(1)
-    } else {
-        *scroll
-    }
-    .min(talkers.len().saturating_sub(visible));
 
+    let hosting = picked == 1;
     let strips: Vec<El> = talkers
         .iter_mut()
-        .skip(*scroll)
-        .take(visible)
-        .map(|tk| {
+        .enumerate()
+        .map(|(idx, tk)| {
+            let slot = tk.slot.max(1);
             let name = if tk.name.is_empty() {
-                format!("Listener {}", tk.slot)
+                if tk.plugin {
+                    format!("Plugin {slot}")
+                } else {
+                    format!("Listener {slot}")
+                }
             } else {
                 tk.name.clone()
             };
+            let strip_id = format!("strip-{idx}");
+            if !hosting {
+                let icon = if tk.plugin { SPEAKER } else { MIC };
+                let badge =
+                    s2_glyph(t, icon, t.tone(Tone::Ink), t.size.icon).align_self(Align::Center);
+                let rail = relay_design::compact_col(
+                    t,
+                    [badge, vertical_label(t, &name, Face::Mono, Tone::Ink)],
+                )
+                .w(t.size.line);
+                return relay_design::strip_frame(t, [rail])
+                    .id(strip_id.as_str())
+                    .tip(name);
+            }
             let mute_id = format!("mute-{}", tk.id);
             tk.muted ^= activated(ui, &mute_id);
             let muted = tk.muted;
@@ -814,15 +813,36 @@ fn microphones(ui: &mut Ui, t: &Tokens, v: &mut Relay) -> El {
             )
             .w(t.size.line);
             relay_design::strip_frame(t, [rail, level])
+                .id(strip_id.as_str())
+                .tip(name)
         })
         .collect();
     if strips.is_empty() {
-        label(t, "Audio sources appear when peers connect.")
+        let msg = match picked {
+            0 => "Connect to a room to see microphones and members.",
+            2 => "Waiting for room members.",
+            _ => "Audio sources appear when peers connect.",
+        };
+        label(t, msg).tone(Tone::Dim).el().grow(1.0)
+    } else if !hosting {
+        let note = label(t, "Room members · host controls mix")
+            .ty(Type::Micro)
             .tone(Tone::Dim)
-            .el()
-            .grow(1.0)
+            .el();
+        container::group(
+            t,
+            [
+                note,
+                relay_design::strip_frame(t, strips)
+                    .scroll_x()
+                    .basis(0.0)
+                    .grow(1.0)
+                    .id("microphones-list"),
+            ],
+        )
+        .grow(1.0)
     } else {
-        relay_design::strip_frame(t, strips).grow(1.0)
+        relay_design::strip_frame(t, strips).scroll_x().grow(1.0)
     }
     .basis(0.0)
     .id("microphones")
@@ -1430,8 +1450,8 @@ mod tests {
             (eb.size(), eb.aspect_ratio(), eb.min_size(), eb.max_size()),
             (SIZE, HOST_BOUNDS.aspect_ratio, MIN_SIZE, MAX_SIZE)
         );
-        *p.editor_size.write().unwrap() = "880x312".into();
-        assert_eq!(build_editor(Arc::clone(&p), Some(prefs)).size(), (880, 312));
+        *p.editor_size.write().unwrap() = "880x440".into();
+        assert_eq!(build_editor(Arc::clone(&p), Some(prefs)).size(), (880, 440));
         *p.editor_size.write().unwrap() = String::new();
         let view = Relay::new(Arc::clone(&p), None);
         assert_eq!(view.host_bounds(), Some(HOST_BOUNDS));
@@ -1439,15 +1459,15 @@ mod tests {
             MorfEditor::open(ParentWindow::Headless, SIZE.0, SIZE.1, 1.0, "RELAY", view).unwrap();
         assert!(ed.tick(1.0 / 60.0).unwrap());
         for (sz, z) in [
-            ((440, 156), 1.0),
-            ((880, 312), 2.0),
-            ((1760, 624), 4.0),
-            ((1100, 312), 2.0),
+            ((440, 220), 1.0),
+            ((880, 440), 2.0),
+            ((1760, 880), 4.0),
+            ((1100, 440), 2.0),
         ] {
             ed.resize(sz.0, sz.1, 1.5);
             assert!(ed.tick(1.0 / 60.0).unwrap() && (ed.driver().zoom() - z).abs() < 1e-3);
         }
-        ed.resize(880, 312, 1.5);
+        ed.resize(880, 440, 1.5);
         assert!(ed.tick(1.0 / 60.0).unwrap());
         let (scale, m) = ((ed.driver().zoom() * 1.5) as f32, NativeMods::default());
         for (param, val) in [(P::MuteInput, 1.0_f32), (P::Passthrough, 0.0_f32)] {
@@ -1791,24 +1811,24 @@ mod tests {
         for (txt, proj, want) in [
             (None, None, SIZE),
             (
-                Some("editor_width = 880\neditor_height = 312\n"),
+                Some("editor_width = 880\neditor_height = 440\n"),
                 None,
-                (880, 312),
+                (880, 440),
             ),
             (
-                Some("editor_width = 440\neditor_height = 156\n"),
+                Some("editor_width = 440\neditor_height = 220\n"),
                 None,
                 MIN_SIZE,
             ),
             (
-                Some("editor_width = 440\neditor_height = 156\n"),
-                Some("880x312"),
-                (880, 312),
+                Some("editor_width = 440\neditor_height = 220\n"),
+                Some("880x440"),
+                (880, 440),
             ),
             (Some("editor_width = 0\neditor_height = -120\n"), None, SIZE),
             (
                 Some(
-                    "# editor_width = 880\neditor_width = 880\neditor_height = 312\neditor_width = 0\n",
+                    "# editor_width = 880\neditor_width = 880\neditor_height = 440\neditor_width = 0\n",
                 ),
                 None,
                 SIZE,
@@ -2146,6 +2166,115 @@ mod tests {
                 assert!(
                     meters.y + meters.h <= strip.y + 0.5,
                     "hosting={hosting} @ {size:?}: meters {meters:?} overlaps info_strip {strip:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mic_button_is_always_present_and_microphones_panel_fits_named_sources() {
+        use relay_core::Talker;
+        // 1. Mic button is visible in Off, Host, and Guest states.
+        for (mode, hosting) in [(0.0_f64, false), (0.5, true), (0.5, false)] {
+            let p = seeded();
+            p.set_normalized(P::Mode.into(), mode);
+            p.link.0.hosting.store(hosting, Relaxed);
+            let mut h = Harness::new(Relay::new(Arc::clone(&p), None), MIN_SIZE);
+            let mics_btn = h.rect("mics");
+            assert!(
+                mics_btn.w > 0.0 && mics_btn.h > 0.0,
+                "mics button missing/empty for mode={mode} hosting={hosting}: {mics_btn:?}"
+            );
+            h.click("mics");
+            let panel = h.rect("microphones");
+            assert!(
+                panel.h >= 110.0,
+                "microphones panel too short for readable names at MIN_SIZE: {panel:?}"
+            );
+        }
+
+        // 2. Host + Guest named sources render cleanly without overlapping info_strip.
+        for (tag, hosting) in [("mics-host-14x", true), ("mics-guest-14x", false)] {
+            let p = seeded();
+            p.set_normalized(P::Mode.into(), 0.5);
+            p.link.0.hosting.store(hosting, Relaxed);
+            p.link.0.set_net(Net::Internet);
+            p.link.0.peers.store(4, Relaxed);
+            *p.link.0.talkers.lock().unwrap() = vec![
+                Talker {
+                    id: "0".into(),
+                    slot: 1,
+                    name: "Andrew".into(),
+                    plugin: true,
+                    stereo: true,
+                    active: true,
+                    peak: [0.65, 0.55],
+                    gain_db: 0.0,
+                    muted: false,
+                },
+                Talker {
+                    id: "1".into(),
+                    slot: 2,
+                    name: "Lepepe67".into(),
+                    plugin: false,
+                    stereo: false,
+                    active: true,
+                    peak: [0.45, 0.45],
+                    gain_db: -3.0,
+                    muted: false,
+                },
+                Talker {
+                    id: "2".into(),
+                    slot: 3,
+                    name: "Camila".into(),
+                    plugin: false,
+                    stereo: false,
+                    active: false,
+                    peak: [0.0, 0.0],
+                    gain_db: 0.0,
+                    muted: true,
+                },
+                Talker {
+                    id: "3".into(),
+                    slot: 4,
+                    name: String::new(),
+                    plugin: false,
+                    stereo: false,
+                    active: true,
+                    peak: [0.3, 0.3],
+                    gain_db: 2.5,
+                    muted: false,
+                },
+            ];
+            let mut h = Harness::new(Relay::new(Arc::clone(&p), None), SIZE);
+            h.click("mics");
+            let panel = h.rect("microphones");
+            let strip = h.rect(INFO_STRIP);
+            assert!(
+                panel.y + panel.h <= strip.y + 0.5,
+                "{tag}: panel {panel:?} overlaps info_strip {strip:?}"
+            );
+            // Verify strip tooltips are registered via explicit bounded IDs.
+            let first_strip = h.rect("strip-0");
+            assert!(
+                first_strip.w > 0.0 && first_strip.h > 0.0,
+                "{tag}: first strip must have registered hit rect for tooltip: {first_strip:?}"
+            );
+            if !hosting {
+                let list = h.rect("microphones-list");
+                assert!(
+                    list.w > 0.0 && list.h > 0.0,
+                    "{tag}: guest scroll list must have explicit id for MORF scroll_x: {list:?}"
+                );
+            }
+            if let Ok(dir) = std::env::var("RELAY_SNAP_DIR") {
+                let mut ui = Ui::new(morf::Look::default());
+                let pm = render_pm(&mut ui, &mut h.view, SIZE, 1.0);
+                moose_test::save_png(
+                    &PathBuf::from(dir).join(format!("relay-{tag}.png")),
+                    pm.data(),
+                    SIZE.0,
+                    SIZE.1,
                 );
             }
         }

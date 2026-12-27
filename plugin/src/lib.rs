@@ -521,11 +521,11 @@ mod state {
         assert_eq!(texts(&b), texts(&a));
         assert!(!*b.params().standard_ui.read().unwrap());
         *b.params().standard_ui.write().unwrap() = true;
-        *b.params().editor_size.write().unwrap() = "880x312".into();
+        *b.params().editor_size.write().unwrap() = "880x440".into();
         let mut c = PluginShell::create();
         restore_plugin(&mut c, &snapshot_plugin(&b)).unwrap();
         assert!(*c.params().standard_ui.read().unwrap());
-        assert_eq!(c.params().saved_editor_size(), (880, 312));
+        assert_eq!(c.params().saved_editor_size(), (880, 440));
         assert_eq!(values(&c), values(&a));
         assert_eq!(texts(&c), texts(&a));
     }
@@ -643,14 +643,14 @@ mod reset_realtime_tests {
         assert_eq!(fit_editor_size(0, 0), ui::SIZE);
         assert_eq!(fit_editor_size(200, 100), ui::MIN_SIZE);
         assert_eq!(fit_editor_size(4000, 2000), ui::MAX_SIZE);
-        assert_eq!(fit_editor_size(880, 312), (880, 312));
+        assert_eq!(fit_editor_size(880, 440), (880, 440));
 
-        // Off-ratio host resize fits inside the requested rectangle at 110:39.
-        let fitted = fit_editor_size(1000, 312);
-        assert_eq!(fitted, (880, 312));
+        // Off-ratio host resize fits inside the requested rectangle at 2:1.
+        let fitted = fit_editor_size(1000, 440);
+        assert_eq!(fitted, (880, 440));
 
         let params = RelayParams::default();
-        *params.editor_size.write().unwrap() = "1000x312".into();
-        assert_eq!(params.saved_editor_size(), (880, 312));
+        *params.editor_size.write().unwrap() = "1000x440".into();
+        assert_eq!(params.saved_editor_size(), (880, 440));
     }
 }

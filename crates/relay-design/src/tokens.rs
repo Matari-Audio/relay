@@ -27,11 +27,11 @@ pub mod icon {
 }
 
 /// Classic 1.0x design canvas, reduced aspect ratio, opening size (1.4x), and drag-to-scale bounds.
-pub const DESIGN_SIZE: (u32, u32) = (440, 156);
-pub const ASPECT_RATIO: (u32, u32) = (110, 39);
-pub const SIZE: (u32, u32) = (616, 218);
-pub const MIN_SIZE: (u32, u32) = (440, 156);
-pub const MAX_SIZE: (u32, u32) = (1760, 624);
+pub const DESIGN_SIZE: (u32, u32) = (440, 220);
+pub const ASPECT_RATIO: (u32, u32) = (2, 1);
+pub const SIZE: (u32, u32) = (616, 308);
+pub const MIN_SIZE: (u32, u32) = (440, 220);
+pub const MAX_SIZE: (u32, u32) = (1760, 880);
 
 /// The colours that RELAY ships with.
 #[must_use]

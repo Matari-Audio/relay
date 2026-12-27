@@ -371,11 +371,13 @@ export class Room extends DurableObject<Env> {
     if (msg.t === "hello") {
       const { kind, auth } = msg;
       if ((kind !== "web" && kind !== "plugin") || typeof auth !== "string" || !/^[0-9a-f]{16}$/.test(auth)) return;
-      ws.serializeAttachment({ ...tag, kind, name: kind === "web" ? cleanName(msg.name) : "" });
+      const name = kind === "web" ? cleanName(msg.name) : "";
+      ws.serializeAttachment({ ...tag, kind, name });
+      if (tag.in && name !== tag.name) this.roster();
       // `mix: "sources"`: this browser can play one track per person.
       const mix = kind === "web" && msg.mix === "sources" ? { mix: "sources" } : {};
       this.log("hello", { id: tag.id, kind, ...(mix.mix ? { mix: mix.mix } : {}), host: !!host });
-      if (host) send(host, { t: "hello", id: tag.id, kind, auth, ...mix });
+      if (host) send(host, { t: "hello", id: tag.id, kind, auth, ...(name ? { name } : {}), ...mix });
       else send(ws, { t: "error", code: "no-host" });
     } else if (msg.t === "name" && tag.kind === "web") {
       const name = cleanName(msg.name);

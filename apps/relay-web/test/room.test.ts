@@ -478,3 +478,29 @@ it("logs host version/os metadata on peer events and sanitizes link telemetry wi
     spy.mockRestore();
   }
 });
+
+it("forwards web listener name in hello to host without logging the name", async () => {
+  const logged: Array<Record<string, unknown>> = [];
+  const spy = vi.spyOn(console, "log").mockImplementation((line) => {
+    try { logged.push(JSON.parse(String(line))); } catch {}
+  });
+  try {
+    const r = room();
+    const h = await open(`/${r}/host?key=${KEY}`);
+    await h.next();
+    const p = await open(`/${r}/peer`);
+    await p.next();
+    p.send({ t: "hello", kind: "web", auth: AUTH, name: "  Lepepe67  " });
+    const hello = await h.next();
+    expect(hello).toMatchObject({ t: "hello", kind: "web", auth: AUTH, name: "Lepepe67" });
+    const helloLog = logged.find((e) => e.ev === "hello" && e.id === hello.id);
+    expect(helloLog).toBeDefined();
+    expect(JSON.stringify(helloLog)).not.toContain("Lepepe67");
+    p.ws.close(1000);
+    await p.closed;
+    h.ws.close(1000);
+    await h.closed;
+  } finally {
+    spy.mockRestore();
+  }
+});
