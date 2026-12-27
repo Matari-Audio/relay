@@ -71,6 +71,59 @@ const RED_HEADER_BYTES: u64 = 5;
 const RED_OFF_OPUS_BPS: u32 = MIN_BPS;
 /// Hysteresis threshold to re-enable RED once path capacity recovers.
 const RED_ON_OPUS_BPS: u32 = 48_000;
+/// Highest Opus bitrate whose 10 ms browser frame still fits 2x inside `str0m`'s
+/// 1,120-byte RTP payload MTU with RFC 2198 RED enabled (measured worst-case VBR
+/// <= 544 B; 2 * 544 + 5 = 1,093 <= 1,120 B).
+const RED_MAX_OPUS_BPS_WEB: u32 = 256_000;
+/// At 5 ms plugin frames, 510 kbps is <= 318 B, so 2x RED always fits inside 1,120 B.
+const RED_MAX_OPUS_BPS_PLUGIN: u32 = MAX_BPS;
+/// Consecutive `STATS_EVERY` (2 s) windows to hold RED on after a real packet loss event (10 s).
+const RED_LOSS_HOLD_WINDOWS: u8 = 5;
+/// Consecutive confirmed 0%-loss `STATS_EVERY` (2 s) windows before shedding RED (6 s).
+const RED_CALM_SHED_WINDOWS: u8 = 3;
+/// Sign bit of RTCP's 24-bit signed cumulative-lost field. `str0m` decodes the
+/// 24-bit field unsigned, so negative values (duplicate packets) appear as `>= 0x80_0000`.
+const RTCP_LOST_SIGN_BIT: u64 = 0x80_0000;
+
+const fn clamp_bps(bps: u32) -> u32 {
+    if bps < MIN_BPS {
+        MIN_BPS
+    } else if bps > MAX_BPS {
+        MAX_BPS
+    } else {
+        bps
+    }
+}
+
+/// Highest Opus bitrate that fits 2x inside `str0m`'s 1,120 B RFC 2198 RED payload ceiling.
+const fn red_max_opus_bps(frame_samples: usize) -> u32 {
+    if frame_samples >= FRAME_WEB {
+        RED_MAX_OPUS_BPS_WEB
+    } else {
+        RED_MAX_OPUS_BPS_PLUGIN
+    }
+}
+
+/// Whether `opus_bps` at `frame_samples` fits 2x inside `str0m`'s RFC 2198 RED MTU ceiling.
+const fn red_fits(opus_bps: u32, frame_samples: usize) -> bool {
+    opus_bps <= red_max_opus_bps(frame_samples)
+}
+
+/// Host per-peer ceiling: default `High` (`256 kbps`) serves browser listeners at
+/// `256 kbps` (fitting 10 ms RED inside `str0m`'s 1,120 B MTU) and plugin peers at
+/// `320 kbps` (5 ms CELT frames fit RED up to `510 kbps`).
+const fn host_peer_cap(cap: u32, web: bool) -> u32 {
+    let cap = clamp_bps(cap);
+    if !web && cap == 256_000 { 320_000 } else { cap }
+}
+
+/// Guest plugin → Host uplink ceiling: auto-promotes to `MAX_BPS` (`510 kbps`) at
+/// default `High` (`256 kbps`) and above to prevent Guest → Host → Browser double-encode
+/// SNR loss, while respecting low-bandwidth `128k` / `64k` tiers.
+const fn guest_uplink_cap(cap: u32) -> u32 {
+    let cap = clamp_bps(cap);
+    if cap >= 256_000 { MAX_BPS } else { cap }
+}
 
 /// Per-packet transport overhead in bits/s for the active frame cadence
 /// (`200 pkt/s` for 5 ms plugin frames, `100 pkt/s` for 10 ms browser frames).
@@ -86,24 +139,30 @@ const fn wire_bps(opus_bps: u32, frame_samples: usize, red: bool) -> u64 {
     payload + packet_overhead_bps(frame_samples, red)
 }
 
-/// Target BWE probe ceiling so `estimate * 0.8` covers full `cap` + RFC 2198 RED
-/// + packet header overhead without throttling healthy links below the user ceiling.
-fn bwe_target(cap: u32, frame_samples: usize) -> u64 {
-    let cap = cap.clamp(MIN_BPS, MAX_BPS);
-    (wire_bps(cap, frame_samples, true) * 5).div_ceil(4)
+/// Target BWE probe ceiling so `estimate * 0.8` covers full effective Opus bitrate
+/// (clamped to the RED MTU ceiling when `red` is enabled) + packet header overhead.
+fn bwe_target(cap: u32, frame_samples: usize, red: bool) -> u64 {
+    let cap = clamp_bps(cap);
+    let opus = if red {
+        cap.min(red_max_opus_bps(frame_samples))
+    } else {
+        cap
+    };
+    (wire_bps(opus, frame_samples, red) * 5).div_ceil(4)
 }
 
-/// Decide whether RFC 2198 RED should be enabled for `estimate` with hysteresis.
-fn next_red(current: bool, estimate: Option<u32>, cap: u32, frame_samples: usize) -> bool {
+/// Decide whether BWE capacity can afford RFC 2198 RED with hysteresis.
+fn bwe_allows_red(current: bool, estimate: Option<u32>, cap: u32, frame_samples: usize) -> bool {
     let Some(est) = estimate else {
         return true;
     };
+    let red_cap = clamp_bps(cap).min(red_max_opus_bps(frame_samples));
     let budget = (u64::from(est) * 8) / 10;
     let red_opus = budget.saturating_sub(packet_overhead_bps(frame_samples, true)) / 2;
     let floor = if current {
         u64::from(RED_OFF_OPUS_BPS)
     } else {
-        u64::from(RED_ON_OPUS_BPS.min(cap.clamp(MIN_BPS, MAX_BPS)))
+        u64::from(RED_ON_OPUS_BPS.min(red_cap))
     };
     red_opus >= floor
 }
@@ -111,7 +170,12 @@ fn next_red(current: bool, estimate: Option<u32>, cap: u32, frame_samples: usize
 /// Effective Opus bitrate (bits/s) budgeted from the peer/path BWE estimate,
 /// active packet-header overhead, and whether RFC 2198 RED is enabled.
 fn effective_bps(estimate: Option<u32>, cap: u32, frame_samples: usize, red: bool) -> u32 {
-    let cap = cap.clamp(MIN_BPS, MAX_BPS);
+    let cap = clamp_bps(cap);
+    let cap = if red {
+        cap.min(red_max_opus_bps(frame_samples))
+    } else {
+        cap
+    };
     let Some(est) = estimate else {
         return cap;
     };
@@ -119,6 +183,66 @@ fn effective_bps(estimate: Option<u32>, cap: u32, frame_samples: usize, red: boo
     let payload = budget.saturating_sub(packet_overhead_bps(frame_samples, red));
     let opus = if red { payload / 2 } else { payload };
     (opus as u32).clamp(MIN_BPS, cap)
+}
+
+/// RTCP-loss-adaptive RFC 2198 RED state machine with hysteresis.
+///
+/// Sheds RED after 3 consecutive clean 2 s stats windows (6 s of 0% loss) to save
+/// ~45% upload bandwidth with zero quality penalty, and re-enables within one
+/// 2 s stats window on real packet loss (`>= 0.5%` or rising `remote_lost`) with
+/// a 10 s hold.
+struct RedState {
+    desired: bool,
+    loss_hold: u8,
+    calm_windows: u8,
+    last_seen_remote_lost: u64,
+}
+
+impl RedState {
+    const fn new(peer_cap: u32, frame_samples: usize) -> Self {
+        Self {
+            desired: red_fits(peer_cap, frame_samples),
+            loss_hold: 0,
+            calm_windows: 0,
+            last_seen_remote_lost: 0,
+        }
+    }
+
+    fn on_cap_change(&mut self, peer_cap: u32, frame_samples: usize) {
+        if self.loss_hold == 0 && !red_fits(peer_cap, frame_samples) {
+            self.desired = false;
+        }
+    }
+
+    fn on_stats(&mut self, egress_loss_pct: Option<f32>, remote_lost: u64) {
+        let valid_lost = remote_lost < RTCP_LOST_SIGN_BIT;
+        let lost_increased = valid_lost && remote_lost > self.last_seen_remote_lost;
+        if valid_lost {
+            self.last_seen_remote_lost = self.last_seen_remote_lost.max(remote_lost);
+        }
+        if egress_loss_pct.is_some_and(|pct| pct >= 0.5) || lost_increased {
+            self.loss_hold = RED_LOSS_HOLD_WINDOWS;
+            self.calm_windows = 0;
+            self.desired = true;
+            return;
+        }
+        match egress_loss_pct {
+            Some(0.0) => {
+                if self.loss_hold > 0 {
+                    self.loss_hold -= 1;
+                } else {
+                    self.calm_windows = self.calm_windows.saturating_add(1);
+                    if self.calm_windows >= RED_CALM_SHED_WINDOWS {
+                        self.desired = false;
+                    }
+                }
+            }
+            Some(_) => {
+                self.calm_windows = 0;
+            }
+            None => {}
+        }
+    }
 }
 
 /// `bwe`: estimate the path to the peer, so the sender can size its bitrate.
@@ -131,7 +255,7 @@ fn new_rtc(now: Instant, bwe: bool) -> Rtc {
         .set_reordering_timeout_audio(Some(Duration::from_millis(12)))
         .set_stats_interval(Some(STATS_EVERY))
         .set_rtcp_report_interval_audio(STATS_EVERY)
-        .enable_bwe(bwe.then(|| Bitrate::bps(bwe_target(MAX_BPS, FRAME_PLUGIN))));
+        .enable_bwe(bwe.then(|| Bitrate::bps(bwe_target(MAX_BPS, FRAME_PLUGIN, true))));
     cfg.codec_config().enable_opus(true, true);
     cfg.codec_config().set_red_distances(&[1]);
     cfg.build(now)
@@ -197,7 +321,9 @@ impl LinkMetrics {
         self.record_rtt(s.rtt);
         self.record_egress_loss(s.loss);
         if let Some(ref r) = s.remote {
-            self.remote_lost = r.packets_lost;
+            if r.packets_lost < RTCP_LOST_SIGN_BIT {
+                self.remote_lost = r.packets_lost;
+            }
             self.remote_jitter = r.jitter;
         }
     }
@@ -734,13 +860,13 @@ impl Voice {
         })
     }
 
-    fn push(&mut self, packet: &[u8], time: u64) {
+    fn push(&mut self, packet: &[u8], time: u64, now: Instant) {
         let pcm = self.decode.run(packet, time);
         if !pcm.is_empty() {
             self.rx_pkts = self.rx_pkts.saturating_add(1);
             let max = pcm.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
             self.rx_peak = self.rx_peak.max(max);
-            self.playout.push(pcm);
+            self.playout.push_at(pcm, now);
         }
     }
 
@@ -767,12 +893,17 @@ struct Peer {
     live: bool,
     dead: bool,
     disconnected: Option<Instant>,
+    enc: OpusEncoder,
     voice: Voice,
     gain: f32,
     /// What the path to this peer carries, bits/s, from TWCC or REMB.
     estimate: u32,
+    /// RTCP-loss-adaptive RED state for this peer.
+    red_state: RedState,
     /// Whether RFC 2198 RED send redundancy is currently enabled on this peer.
     red: bool,
+    /// Whether BWE `desired_bitrate` currently targets RED wire budget.
+    bwe_red: bool,
     /// Audio packets written to this peer.
     tx_pkts: u64,
     metrics: LinkMetrics,
@@ -783,36 +914,53 @@ impl Peer {
         if self.web { FRAME_WEB } else { FRAME_PLUGIN }
     }
 
-    fn sync_red(&mut self, cap: u32) {
-        let want = next_red(self.red, Some(self.estimate), cap, self.frame_samples());
-        if want != self.red {
+    fn effective_cap(&self, cap: u32) -> u32 {
+        host_peer_cap(cap, self.web)
+    }
+
+    fn want_red(&self, cap: u32) -> bool {
+        let peer_cap = self.effective_cap(cap);
+        let frame = self.frame_samples();
+        self.red_state.desired && bwe_allows_red(self.red, Some(self.estimate), peer_cap, frame)
+    }
+
+    fn sync_red(&mut self, cap: u32, gated: bool) {
+        let want = self.want_red(cap);
+        let red_changed = want != self.red;
+        if red_changed {
             self.red = want;
             self.rtc.direct_api().set_red_send(self.mid, want);
+        }
+        let probe_red = self.red || self.red_state.desired;
+        if red_changed || probe_red != self.bwe_red {
+            self.bwe_red = probe_red;
+            if !gated {
+                let target = bwe_target(self.effective_cap(cap), self.frame_samples(), probe_red);
+                self.rtc.bwe().set_desired_bitrate(Bitrate::bps(target));
+            }
         }
     }
 
     fn opus_bitrate(&self, cap: u32) -> u32 {
+        let peer_cap = self.effective_cap(cap);
         let frame = self.frame_samples();
-        let red = next_red(self.red, Some(self.estimate), cap, frame);
-        effective_bps(Some(self.estimate), cap, frame, red)
+        let red = self.want_red(cap);
+        effective_bps(Some(self.estimate), peer_cap, frame, red)
     }
 }
 
-/// Share: every internet peer, one 5 ms CELT encoder for plugins and one
-/// 10 ms CELT encoder for browser listeners.
+/// Share: every internet peer with its own Opus encoder (5 ms CELT for plugins,
+/// 10 ms CELT for browser listeners) so one slow link never degrades the room.
 pub struct Host {
     inst: u64,
     ice: Ice,
     peers: Vec<Peer>,
-    enc: OpusEncoder,
-    web_enc: OpusEncoder,
     up: Option<((u32, u32), Resample)>,
     pcm: Vec<f32>,
     web_pcm: Vec<f32>,
     time: u64,
     web_time: u64,
     packet: Vec<u8>,
-    web_packet: Vec<u8>,
     /// Talkback: 48 kHz frames owed, times the host rate.
     owed: u64,
     mix: Vec<f32>,
@@ -825,37 +973,30 @@ pub struct Host {
     talk_queue: VecDeque<f32>,
     talk_primed: bool,
     talk_rate: u32,
-    /// The user's ceiling, bits/s. The encoder runs at the lowest peer
-    /// estimate under it.
+    /// The user's ceiling, bits/s. Each peer encodes independently up to its tier cap.
     pub cap: u32,
     /// Silent 48 kHz frames in a row; at [`GATE_AFTER_FRAMES`] sending pauses.
     silent_frames: u32,
     web_silent_frames: u32,
     /// Last signaling roster snapshot so newly-offered peers get their slot/name immediately.
     roster: Vec<(String, usize, String)>,
+    /// Host DAW block size scaled to 48 kHz frames for `StreamPlayout` sizing.
+    host_block_frames: usize,
 }
 
 impl Host {
     pub fn new(map: bool) -> Option<Self> {
-        let mut enc = OpusEncoder::new(48_000, CHANNELS, Application::RestrictedLowDelay).ok()?;
-        enc.bitrate_bps = MAX_BPS as i32;
-        let mut web_enc =
-            OpusEncoder::new(48_000, CHANNELS, Application::RestrictedLowDelay).ok()?;
-        web_enc.bitrate_bps = MAX_BPS as i32;
         let ice = Ice::open(map)?;
         Some(Self {
             inst: diag::next_instance(),
             ice,
             peers: Vec::new(),
-            enc,
-            web_enc,
             up: None,
             pcm: Vec::new(),
             web_pcm: Vec::new(),
             time: 0,
             web_time: 0,
             packet: vec![0; 1500],
-            web_packet: vec![0; 1500],
             owed: 0,
             mix: Vec::new(),
             remote: Vec::new(),
@@ -871,12 +1012,37 @@ impl Host {
             silent_frames: 0,
             web_silent_frames: 0,
             roster: Vec::new(),
+            host_block_frames: 0,
         })
+    }
+
+    fn is_gated(&self, web: bool) -> bool {
+        if web {
+            self.web_silent_frames >= GATE_AFTER_FRAMES
+        } else {
+            self.silent_frames >= GATE_AFTER_FRAMES
+        }
     }
 
     /// Bind this host to the owning session's diagnostic instance ID.
     pub fn set_inst(&mut self, inst: u64) {
         self.inst = inst;
+    }
+
+    /// Propagate the host DAW's real audio block size (scaled to 48 kHz frames)
+    /// to every peer's `StreamPlayout` so 512/1024-sample hosts prime cleanly.
+    pub fn set_host_block(&mut self, block: usize, rate: u32) {
+        let block_48k = if block > 0 && rate > 0 {
+            ((block as u64 * 48_000).div_ceil(u64::from(rate))) as usize
+        } else {
+            0
+        };
+        if block_48k != self.host_block_frames {
+            self.host_block_frames = block_48k;
+            for p in &mut self.peers {
+                p.voice.playout.set_block_frames(block_48k);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -886,6 +1052,11 @@ impl Host {
     /// Peers with audio flowing.
     pub fn live(&self) -> usize {
         self.peers.iter().filter(|p| p.live).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_playout_target(&self, idx: usize) -> Option<usize> {
+        self.peers.get(idx).map(|p| p.voice.playout.target())
     }
 
     /// Whether `id` has an established WebRTC connection (including during
@@ -922,9 +1093,15 @@ impl Host {
                 ((*s).max(1), picked.to_owned())
             })
             .unwrap_or_else(|| (self.peers.len() + 1, name.to_owned()));
-        let mut rtc = new_rtc(now, true);
         let frame = if web { FRAME_WEB } else { FRAME_PLUGIN };
-        let target_bwe = bwe_target(self.cap, frame);
+        let peer_cap = host_peer_cap(self.cap, web);
+        let red_state = RedState::new(peer_cap, frame);
+        let initial_red = red_state.desired;
+        let target_bwe = bwe_target(peer_cap, frame, initial_red);
+        let mut enc = OpusEncoder::new(48_000, CHANNELS, Application::RestrictedLowDelay).ok()?;
+        enc.bitrate_bps =
+            effective_bps(Some(target_bwe as u32), peer_cap, frame, initial_red) as i32;
+        let mut rtc = new_rtc(now, true);
         rtc.bwe().set_desired_bitrate(Bitrate::bps(target_bwe));
         for c in self.ice.candidates() {
             rtc.add_local_candidate(c);
@@ -939,8 +1116,13 @@ impl Host {
             None,
         );
         let (offer, pending) = api.apply()?;
+        rtc.direct_api().set_red_send(mid, initial_red);
         let next = drain(&mut rtc, &self.ice, |_| {})?;
         let sdp = patch_opus_sdp(&offer.to_sdp_string(), !web);
+        let mut voice = Voice::new(web)?;
+        if self.host_block_frames > 0 {
+            voice.playout.set_block_frames(self.host_block_frames);
+        }
         self.peers.push(Peer {
             id: id.to_owned(),
             web,
@@ -953,10 +1135,13 @@ impl Host {
             live: false,
             dead: false,
             disconnected: None,
-            voice: Voice::new(web)?,
+            enc,
+            voice,
             gain: 1.0,
             estimate: target_bwe as u32,
-            red: true,
+            red_state,
+            red: initial_red,
+            bwe_red: initial_red,
             tx_pkts: 0,
             metrics: LinkMetrics::default(),
         });
@@ -964,6 +1149,10 @@ impl Host {
     }
 
     pub fn answer(&mut self, id: &str, sdp: &str) {
+        let cap = self.cap;
+        let inst = self.inst;
+        let plugin_gated = self.is_gated(false);
+        let web_gated = self.is_gated(true);
         let Some(p) = self.peers.iter_mut().find(|p| p.id == id) else {
             return;
         };
@@ -973,13 +1162,21 @@ impl Host {
         let Some(pending) = p.pending.take() else {
             return;
         };
+        let gated = if p.web { web_gated } else { plugin_gated };
         p.dead = p.rtc.sdp_api().accept_answer(pending, answer).is_err();
-        p.next = Self::drain(p, &self.ice, self.cap, Instant::now(), self.inst);
+        if !p.dead {
+            p.rtc.direct_api().set_red_send(p.mid, p.red);
+        }
+        p.next = Self::drain(p, &self.ice, cap, gated, Instant::now(), inst);
     }
 
     /// Browser candidates arrive after the answer. The offer's ICE username
     /// keeps late candidates from an earlier connection out of a replacement.
     pub fn candidate(&mut self, id: &str, candidate: &str, ufrag: &str) {
+        let cap = self.cap;
+        let inst = self.inst;
+        let plugin_gated = self.is_gated(false);
+        let web_gated = self.is_gated(true);
         let Some(p) = self.peers.iter_mut().find(|p| p.id == id) else {
             return;
         };
@@ -987,8 +1184,9 @@ impl Host {
             return;
         }
         if let Ok(c) = Candidate::from_sdp_string(candidate) {
+            let gated = if p.web { web_gated } else { plugin_gated };
             p.rtc.add_remote_candidate(c);
-            p.next = Self::drain(p, &self.ice, self.cap, Instant::now(), self.inst);
+            p.next = Self::drain(p, &self.ice, cap, gated, Instant::now(), inst);
         }
     }
 
@@ -999,6 +1197,10 @@ impl Host {
     /// Announce discoveries to peers already negotiating or playing.
     pub fn trickle(&mut self) -> Vec<(String, String, String)> {
         let now = Instant::now();
+        let cap = self.cap;
+        let inst = self.inst;
+        let plugin_gated = self.is_gated(false);
+        let web_gated = self.is_gated(true);
         let mut messages = Vec::new();
         for c in self.ice.discoveries() {
             for p in &mut self.peers {
@@ -1008,8 +1210,9 @@ impl Host {
                     .map(Candidate::to_sdp_string)
                 {
                     let ufrag = p.rtc.direct_api().local_ice_credentials().ufrag;
+                    let gated = if p.web { web_gated } else { plugin_gated };
                     messages.push((p.id.clone(), candidate, ufrag));
-                    p.next = Self::drain(p, &self.ice, self.cap, now, self.inst);
+                    p.next = Self::drain(p, &self.ice, cap, gated, now, inst);
                 }
             }
         }
@@ -1018,23 +1221,28 @@ impl Host {
 
     /// Network in, timers, dead peers out.
     pub fn poll(&mut self, now: Instant) {
+        let cap = self.cap;
+        let inst = self.inst;
+        let plugin_gated = self.is_gated(false);
+        let web_gated = self.is_gated(true);
         while let Some((local, from, n)) = self.ice.recv() {
             let Ok(r) = Receive::new(Protocol::Udp, from, local, &self.ice.buf[..n]) else {
                 continue;
             };
             let input = Input::Receive(now, r);
             if let Some(p) = self.peers.iter_mut().find(|p| p.rtc.accepts(&input)) {
+                let gated = if p.web { web_gated } else { plugin_gated };
                 p.dead |= p.rtc.handle_input(input).is_err();
-                p.next = Self::drain(p, &self.ice, self.cap, now, self.inst);
+                p.next = Self::drain(p, &self.ice, cap, gated, now, inst);
             }
         }
         for p in &mut self.peers {
             if now >= p.next {
+                let gated = if p.web { web_gated } else { plugin_gated };
                 p.dead |= p.rtc.handle_input(Input::Timeout(now)).is_err();
-                p.next = Self::drain(p, &self.ice, self.cap, now, self.inst);
+                p.next = Self::drain(p, &self.ice, cap, gated, now, inst);
             }
         }
-        let inst = self.inst;
         self.peers.retain(|p| {
             let timed_out = p
                 .disconnected
@@ -1068,8 +1276,9 @@ impl Host {
         });
     }
 
-    fn drain(p: &mut Peer, ice: &Ice, cap: u32, now: Instant, inst: u64) -> Instant {
-        let max_est = bwe_target(MAX_BPS, p.frame_samples());
+    fn drain(p: &mut Peer, ice: &Ice, cap: u32, gated: bool, now: Instant, inst: u64) -> Instant {
+        let frame = p.frame_samples();
+        let max_est = bwe_target(MAX_BPS, frame, true).max(bwe_target(MAX_BPS, frame, false));
         let id = p.id.as_str();
         let kind = if p.web { "web" } else { "plugin" };
         let (live, dead, voice, estimate, disconnected, metrics) = (
@@ -1080,6 +1289,16 @@ impl Host {
             &mut p.disconnected,
             &mut p.metrics,
         );
+        let mut stats_tick = false;
+        let mut window_loss_pct: Option<f32> = None;
+        let mut record_window_loss = |fraction: Option<f32>| {
+            if let Some(f) = fraction
+                && f.is_finite()
+            {
+                let pct = (f.clamp(0.0, 1.0) * 1000.0).round() / 10.0;
+                window_loss_pct = Some(window_loss_pct.map_or(pct, |prev| prev.max(pct)));
+            }
+        };
         let next = drain(&mut p.rtc, ice, |e| match e {
             Event::Connected => {
                 *live = true;
@@ -1089,7 +1308,7 @@ impl Host {
                     json!({"id": id, "kind": kind, "state": "dtls_connected"}),
                 );
             }
-            Event::MediaData(m) => voice.push(&m.data, m.time.numer()),
+            Event::MediaData(m) => voice.push(&m.data, m.time.numer(), now),
             Event::EgressBitrateEstimate(
                 BweKind::Twcc { estimate: b, .. } | BweKind::Remb { estimate: b, .. },
             ) => *estimate = b.as_u64().min(max_est) as u32,
@@ -1112,64 +1331,84 @@ impl Host {
                     json!({"id": id, "kind": kind, "state": ice_state_name(state)}),
                 );
             }
-            Event::PeerStats(s) => metrics.on_peer_stats(&s),
-            Event::MediaEgressStats(s) => metrics.on_egress_stats(&s),
+            Event::PeerStats(s) => {
+                metrics.on_peer_stats(&s);
+                stats_tick = true;
+                record_window_loss(s.egress_loss_fraction);
+            }
+            Event::MediaEgressStats(s) => {
+                metrics.on_egress_stats(&s);
+                stats_tick = true;
+                record_window_loss(s.loss);
+            }
             Event::MediaIngressStats(s) => metrics.on_ingress_stats(&s),
             _ => {}
         });
         *dead |= next.is_none();
-        p.sync_red(cap);
+        if stats_tick {
+            p.red_state.on_stats(window_loss_pct, p.metrics.remote_lost);
+        }
+        p.sync_red(cap, gated);
         next.unwrap_or(now)
     }
 
-    /// What Opus encodes at for plugin peers, bits/s.
+    /// Highest active Opus bitrate across plugin peers, bits/s.
     fn plugin_bitrate(&self) -> u32 {
         self.peers
             .iter()
             .filter(|p| p.live && !p.web)
             .map(|p| p.opus_bitrate(self.cap))
-            .min()
-            .unwrap_or_else(|| self.cap.clamp(MIN_BPS, MAX_BPS))
+            .max()
+            .unwrap_or_else(|| host_peer_cap(self.cap, false))
     }
 
-    /// What Opus encodes at for browser listeners, bits/s.
+    /// Highest active Opus bitrate across browser listeners, bits/s.
     fn web_bitrate(&self) -> u32 {
         self.peers
             .iter()
             .filter(|p| p.live && p.web)
             .map(|p| p.opus_bitrate(self.cap))
-            .min()
-            .unwrap_or_else(|| self.cap.clamp(MIN_BPS, MAX_BPS))
+            .max()
+            .unwrap_or_else(|| host_peer_cap(self.cap, true))
     }
 
-    /// Reported Opus bitrate for the editor: lowest active (non-gated) peer path.
+    /// Reported Opus bitrate for the editor: highest active (non-gated) peer path,
+    /// so one slow listener does not make the room readout look throttled.
     pub fn bitrate(&self) -> u32 {
-        let plugin_gated = self.silent_frames >= GATE_AFTER_FRAMES;
-        let web_gated = self.web_silent_frames >= GATE_AFTER_FRAMES;
+        let plugin_gated = self.is_gated(false);
+        let web_gated = self.is_gated(true);
         self.peers
             .iter()
             .filter(|p| p.live && !(if p.web { web_gated } else { plugin_gated }))
             .map(|p| p.opus_bitrate(self.cap))
-            .min()
+            .max()
             .or_else(|| {
                 self.peers
                     .iter()
                     .filter(|p| p.live)
                     .map(|p| p.opus_bitrate(self.cap))
-                    .min()
+                    .max()
             })
-            .unwrap_or_else(|| self.cap.clamp(MIN_BPS, MAX_BPS))
+            .unwrap_or_else(|| clamp_bps(self.cap))
     }
 
-    /// Set the user's ceiling; estimators probe up to the full wire budget
-    /// (RED + packet overhead) / 0.8 so 100% of `cap` is reachable on healthy links.
+    /// Set the user's ceiling; each peer's BWE probes up to its active wire budget
+    /// (RED + packet overhead) / 0.8 so 100% of its tier cap is reachable.
     pub fn set_cap(&mut self, cap: u32) {
         if cap != self.cap {
             self.cap = cap;
+            let plugin_gated = self.is_gated(false);
+            let web_gated = self.is_gated(true);
             for p in &mut self.peers {
-                let want = bwe_target(cap, p.frame_samples());
-                p.rtc.bwe().set_desired_bitrate(Bitrate::bps(want));
-                p.sync_red(cap);
+                let peer_cap = p.effective_cap(cap);
+                let frame = p.frame_samples();
+                let gated = if p.web { web_gated } else { plugin_gated };
+                p.red_state.on_cap_change(peer_cap, frame);
+                p.sync_red(cap, gated);
+                if !gated {
+                    let want = bwe_target(peer_cap, frame, p.bwe_red);
+                    p.rtc.bwe().set_desired_bitrate(Bitrate::bps(want));
+                }
             }
         }
     }
@@ -1325,24 +1564,14 @@ impl Host {
             self.browser_pcm.clear();
             self.lan_pcm.clear();
         }
-        for p in self.peers.iter_mut().filter(|p| p.live) {
-            p.sync_red(self.cap);
-        }
-        self.enc.bitrate_bps = self.plugin_bitrate() as i32;
-        self.web_enc.bitrate_bps = self.web_bitrate() as i32;
+        let cap = self.cap;
+        let inst = self.inst;
 
-        // 1. Plugin peers: 5 ms CELT frames (FRAME_PLUGIN = 240).
+        // 1. Plugin peers: 5 ms CELT frames (FRAME_PLUGIN = 240), encoded per peer.
         while self.pcm.len() >= FRAME_PLUGIN * CHANNELS {
-            let chunk = &self.pcm[..FRAME_PLUGIN * CHANNELS];
-            let quiet = chunk.iter().all(|s| s.abs() < SILENT);
-            let n = if has_plugin {
-                self.enc
-                    .encode(chunk, FRAME_PLUGIN, &mut self.packet)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            self.pcm.drain(..FRAME_PLUGIN * CHANNELS);
+            let quiet = self.pcm[..FRAME_PLUGIN * CHANNELS]
+                .iter()
+                .all(|s| s.abs() < SILENT);
             let at = MediaTime::new(self.time, Frequency::FORTY_EIGHT_KHZ);
             self.time += FRAME_PLUGIN as u64;
             let was = self.silent_frames >= GATE_AFTER_FRAMES;
@@ -1353,33 +1582,43 @@ impl Host {
             };
             let gated = self.silent_frames >= GATE_AFTER_FRAMES;
             if gated != was {
-                let want = if gated {
-                    u64::from(MIN_BPS)
-                } else {
-                    bwe_target(self.cap, FRAME_PLUGIN)
-                };
                 for p in self.peers.iter_mut().filter(|p| !p.web) {
+                    let want = if gated {
+                        u64::from(MIN_BPS)
+                    } else {
+                        bwe_target(p.effective_cap(cap), FRAME_PLUGIN, p.bwe_red)
+                    };
                     p.rtc.bwe().set_desired_bitrate(Bitrate::bps(want));
                 }
             }
-            if gated || !has_plugin || n == 0 {
-                continue;
-            }
-            let data: Arc<[u8]> = self.packet[..n].into();
-            for p in self.peers.iter_mut().filter(|p| p.live && !p.web) {
-                if let Some(w) = p.rtc.writer(p.mid) {
-                    if w.write(PT, now, at, Arc::clone(&data)).is_ok() {
-                        p.tx_pkts = p.tx_pkts.saturating_add(1);
-                    } else {
-                        p.metrics.tx_errs = p.metrics.tx_errs.saturating_add(1);
-                        p.dead = true;
+            if !gated && has_plugin {
+                let chunk = &self.pcm[..FRAME_PLUGIN * CHANNELS];
+                let ice = &self.ice;
+                let packet = &mut self.packet;
+                for p in self.peers.iter_mut().filter(|p| p.live && !p.web) {
+                    p.sync_red(cap, false);
+                    p.enc.bitrate_bps = p.opus_bitrate(cap) as i32;
+                    let n = p.enc.encode(chunk, FRAME_PLUGIN, packet).unwrap_or(0);
+                    if n == 0 {
+                        continue;
                     }
+                    let data: Arc<[u8]> = packet[..n].into();
+                    if let Some(w) = p.rtc.writer(p.mid) {
+                        if w.write(PT, now, at, data).is_ok() {
+                            p.tx_pkts = p.tx_pkts.saturating_add(1);
+                        } else {
+                            p.metrics.tx_errs = p.metrics.tx_errs.saturating_add(1);
+                            p.dead = true;
+                        }
+                    }
+                    p.next = Self::drain(p, ice, cap, false, now, inst);
                 }
-                p.next = Self::drain(p, &self.ice, self.cap, now, self.inst);
             }
+            self.pcm.drain(..FRAME_PLUGIN * CHANNELS);
         }
 
-        // 2. Browser listeners: 10 ms CELT frames (FRAME_WEB = 480) of host + plugin + LAN mix.
+        // 2. Browser listeners: 10 ms CELT frames (FRAME_WEB = 480) of host + plugin + LAN mix,
+        // mixed once and encoded independently per browser peer.
         while has_web && self.web_pcm.len() >= FRAME_WEB * CHANNELS {
             self.mix.clear();
             self.mix
@@ -1393,10 +1632,6 @@ impl Host {
             for (dst, src) in self.mix.iter_mut().zip(self.lan_pcm.drain(..lan_available)) {
                 *dst += src;
             }
-            let web_n = self
-                .web_enc
-                .encode(&self.mix, FRAME_WEB, &mut self.web_packet)
-                .unwrap_or(0);
             let quiet = self.mix.iter().all(|s| s.abs() < SILENT);
             let at = MediaTime::new(self.web_time, Frequency::FORTY_EIGHT_KHZ);
             self.web_time += FRAME_WEB as u64;
@@ -1408,29 +1643,38 @@ impl Host {
             };
             let gated = self.web_silent_frames >= GATE_AFTER_FRAMES;
             if gated != was {
-                let want = if gated {
-                    u64::from(MIN_BPS)
-                } else {
-                    bwe_target(self.cap, FRAME_WEB)
-                };
                 for p in self.peers.iter_mut().filter(|p| p.web) {
+                    let want = if gated {
+                        u64::from(MIN_BPS)
+                    } else {
+                        bwe_target(p.effective_cap(cap), FRAME_WEB, p.bwe_red)
+                    };
                     p.rtc.bwe().set_desired_bitrate(Bitrate::bps(want));
                 }
             }
-            if gated || web_n == 0 {
+            if gated {
                 continue;
             }
-            let web_data: Arc<[u8]> = self.web_packet[..web_n].into();
+            let mix = &self.mix;
+            let ice = &self.ice;
+            let packet = &mut self.packet;
             for p in self.peers.iter_mut().filter(|p| p.live && p.web) {
+                p.sync_red(cap, false);
+                p.enc.bitrate_bps = p.opus_bitrate(cap) as i32;
+                let n = p.enc.encode(mix, FRAME_WEB, packet).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let data: Arc<[u8]> = packet[..n].into();
                 if let Some(w) = p.rtc.writer(p.mid) {
-                    if w.write(PT, now, at, Arc::clone(&web_data)).is_ok() {
+                    if w.write(PT, now, at, data).is_ok() {
                         p.tx_pkts = p.tx_pkts.saturating_add(1);
                     } else {
                         p.metrics.tx_errs = p.metrics.tx_errs.saturating_add(1);
                         p.dead = true;
                     }
                 }
-                p.next = Self::drain(p, &self.ice, self.cap, now, self.inst);
+                p.next = Self::drain(p, ice, cap, false, now, inst);
             }
         }
     }
@@ -1518,7 +1762,9 @@ pub struct Guest {
     silent_frames: u32,
     cap: u32,
     estimate: u32,
+    red_state: RedState,
     red: bool,
+    bwe_red: bool,
     tx_pkts: u64,
     rx_pkts: u64,
     rx_peak: f32,
@@ -1529,6 +1775,9 @@ impl Guest {
     pub fn new(map: bool) -> Option<Self> {
         let mut enc = OpusEncoder::new(48_000, CHANNELS, Application::RestrictedLowDelay).ok()?;
         enc.bitrate_bps = MAX_BPS as i32;
+        let uplink_cap = guest_uplink_cap(MAX_BPS);
+        let red_state = RedState::new(uplink_cap, FRAME_PLUGIN);
+        let initial_red = red_state.desired;
         Some(Self {
             inst: diag::next_instance(),
             ice: Ice::open(map)?,
@@ -1550,8 +1799,10 @@ impl Guest {
             disconnected: None,
             silent_frames: 0,
             cap: MAX_BPS,
-            estimate: bwe_target(MAX_BPS, FRAME_PLUGIN) as u32,
-            red: true,
+            estimate: bwe_target(uplink_cap, FRAME_PLUGIN, initial_red) as u32,
+            red_state,
+            red: initial_red,
+            bwe_red: initial_red,
             tx_pkts: 0,
             rx_pkts: 0,
             rx_peak: 0.0,
@@ -1564,13 +1815,26 @@ impl Guest {
         self.inst = inst;
     }
 
+    fn effective_cap(&self) -> u32 {
+        guest_uplink_cap(self.cap)
+    }
+
+    fn want_red(&self) -> bool {
+        let cap = self.effective_cap();
+        let est = self.live().then_some(self.estimate);
+        self.red_state.desired && bwe_allows_red(self.red, est, cap, FRAME_PLUGIN)
+    }
+
     pub fn offer(&mut self, sdp: &str, now: Instant) -> Option<String> {
-        let mid = sdp
+        let mid_str = sdp
             .lines()
             .find_map(|line| line.strip_prefix("a=mid:"))?
             .trim();
+        let uplink_cap = self.effective_cap();
+        let red_state = RedState::new(uplink_cap, FRAME_PLUGIN);
+        let initial_red = red_state.desired;
+        let want = bwe_target(uplink_cap, FRAME_PLUGIN, initial_red);
         let mut rtc = new_rtc(now, true);
-        let want = bwe_target(self.cap, FRAME_PLUGIN);
         rtc.bwe().set_desired_bitrate(Bitrate::bps(want));
         for c in self.ice.candidates() {
             rtc.add_local_candidate(c);
@@ -1579,9 +1843,11 @@ impl Guest {
             .sdp_api()
             .accept_offer(SdpOffer::from_sdp_string(sdp).ok()?)
             .ok()?;
+        let mid = Mid::from(mid_str);
+        rtc.direct_api().set_red_send(mid, initial_red);
         let next = drain(&mut rtc, &self.ice, |_| {})?;
         self.rtc = Some((rtc, next));
-        self.mid = Some(Mid::from(mid));
+        self.mid = Some(mid);
         self.generation = sdp
             .lines()
             .find_map(|l| l.strip_prefix("a=ice-ufrag:"))
@@ -1596,7 +1862,9 @@ impl Guest {
         self.send_pcm.clear();
         self.time = 0;
         self.estimate = want as u32;
-        self.red = true;
+        self.red_state = red_state;
+        self.red = initial_red;
+        self.bwe_red = initial_red;
         self.tx_pkts = 0;
         self.rx_pkts = 0;
         self.rx_peak = 0.0;
@@ -1605,11 +1873,25 @@ impl Guest {
     }
 
     fn sync_red(&mut self) {
-        let want = next_red(self.red, Some(self.estimate), self.cap, FRAME_PLUGIN);
-        if want != self.red {
+        let want = self.want_red();
+        let red_changed = want != self.red;
+        if red_changed {
             self.red = want;
             if let (Some((rtc, _)), Some(mid)) = (self.rtc.as_mut(), self.mid) {
                 rtc.direct_api().set_red_send(mid, want);
+            }
+        }
+        let probe_red = self.red || self.red_state.desired;
+        if red_changed || probe_red != self.bwe_red {
+            self.bwe_red = probe_red;
+            let uplink_cap = self.effective_cap();
+            let gated = self.silent_frames >= GATE_AFTER_FRAMES;
+            if !gated && let Some((rtc, _)) = self.rtc.as_mut() {
+                rtc.bwe().set_desired_bitrate(Bitrate::bps(bwe_target(
+                    uplink_cap,
+                    FRAME_PLUGIN,
+                    probe_red,
+                )));
             }
         }
     }
@@ -1618,13 +1900,24 @@ impl Guest {
         let Some((rtc, next)) = self.rtc.as_mut() else {
             return;
         };
-        let max_est = bwe_target(MAX_BPS, FRAME_PLUGIN);
+        let max_est =
+            bwe_target(MAX_BPS, FRAME_PLUGIN, true).max(bwe_target(MAX_BPS, FRAME_PLUGIN, false));
         let inst = self.inst;
         let packets = &mut self.pending_rx;
         let disconnected = &mut self.disconnected;
         let ever_connected = &mut self.ever_connected;
         let estimate = &mut self.estimate;
         let metrics = &mut self.metrics;
+        let mut stats_tick = false;
+        let mut window_loss_pct: Option<f32> = None;
+        let mut record_window_loss = |fraction: Option<f32>| {
+            if let Some(f) = fraction
+                && f.is_finite()
+            {
+                let pct = (f.clamp(0.0, 1.0) * 1000.0).round() / 10.0;
+                window_loss_pct = Some(window_loss_pct.map_or(pct, |prev| prev.max(pct)));
+            }
+        };
         let drained = drain(rtc, &self.ice, |e| match e {
             Event::Connected => {
                 *ever_connected = true;
@@ -1658,8 +1951,16 @@ impl Guest {
                     json!({"role": "guest", "state": ice_state_name(state)}),
                 );
             }
-            Event::PeerStats(s) => metrics.on_peer_stats(&s),
-            Event::MediaEgressStats(s) => metrics.on_egress_stats(&s),
+            Event::PeerStats(s) => {
+                metrics.on_peer_stats(&s);
+                stats_tick = true;
+                record_window_loss(s.egress_loss_fraction);
+            }
+            Event::MediaEgressStats(s) => {
+                metrics.on_egress_stats(&s);
+                stats_tick = true;
+                record_window_loss(s.loss);
+            }
             Event::MediaIngressStats(s) => metrics.on_ingress_stats(&s),
             _ => {}
         });
@@ -1669,6 +1970,10 @@ impl Guest {
                 self.dead = true;
                 *next = now;
             }
+        }
+        if stats_tick {
+            self.red_state
+                .on_stats(window_loss_pct, self.metrics.remote_lost);
         }
         self.sync_red();
     }
@@ -1681,6 +1986,9 @@ impl Guest {
         self.dead = false;
         self.disconnected = None;
         self.pending_rx.clear();
+        self.red_state = RedState::new(self.effective_cap(), FRAME_PLUGIN);
+        self.red = self.red_state.desired;
+        self.bwe_red = self.red;
         self.tx_pkts = 0;
         self.rx_pkts = 0;
         self.rx_peak = 0.0;
@@ -1704,20 +2012,27 @@ impl Guest {
     }
 
     pub fn bitrate(&self) -> u32 {
+        let cap = self.effective_cap();
         let est = self.live().then_some(self.estimate);
-        let red = next_red(self.red, est, self.cap, FRAME_PLUGIN);
-        effective_bps(est, self.cap, FRAME_PLUGIN, red)
+        let red = self.want_red();
+        effective_bps(est, cap, FRAME_PLUGIN, red)
     }
 
     pub fn set_cap(&mut self, cap: u32) -> u32 {
-        let clamped = cap.clamp(MIN_BPS, MAX_BPS);
+        let clamped = clamp_bps(cap);
         if clamped != self.cap {
             self.cap = clamped;
-            if let Some((rtc, _)) = self.rtc.as_mut() {
-                rtc.bwe()
-                    .set_desired_bitrate(Bitrate::bps(bwe_target(clamped, FRAME_PLUGIN)));
-            }
+            let uplink_cap = self.effective_cap();
+            let gated = self.silent_frames >= GATE_AFTER_FRAMES;
+            self.red_state.on_cap_change(uplink_cap, FRAME_PLUGIN);
             self.sync_red();
+            if !gated && let Some((rtc, _)) = self.rtc.as_mut() {
+                rtc.bwe().set_desired_bitrate(Bitrate::bps(bwe_target(
+                    uplink_cap,
+                    FRAME_PLUGIN,
+                    self.bwe_red,
+                )));
+            }
         }
         let bps = self.bitrate();
         self.enc.bitrate_bps = bps as i32;
@@ -1771,8 +2086,9 @@ impl Guest {
             Some(r) => r.run(samples, &mut self.send_pcm),
             None => self.send_pcm.extend_from_slice(samples),
         }
+        let uplink_cap = self.effective_cap();
         self.enc.bitrate_bps =
-            effective_bps(Some(self.estimate), self.cap, FRAME_PLUGIN, self.red) as i32;
+            effective_bps(Some(self.estimate), uplink_cap, FRAME_PLUGIN, self.red) as i32;
         while self.send_pcm.len() >= FRAME_PLUGIN * CHANNELS {
             let chunk = &self.send_pcm[..FRAME_PLUGIN * CHANNELS];
             let n = self
@@ -1793,7 +2109,7 @@ impl Guest {
                 let want = if gated {
                     u64::from(MIN_BPS)
                 } else {
-                    bwe_target(self.cap, FRAME_PLUGIN)
+                    bwe_target(uplink_cap, FRAME_PLUGIN, self.bwe_red)
                 };
                 rtc.bwe().set_desired_bitrate(Bitrate::bps(want));
             }
@@ -1976,7 +2292,7 @@ mod tests {
             "510 kbps ceiling must be reachable"
         );
         host.set_cap(192_000);
-        host.peers[0].estimate = bwe_target(192_000, FRAME_PLUGIN) as u32;
+        host.peers[0].estimate = bwe_target(192_000, FRAME_PLUGIN, true) as u32;
         assert_eq!(
             host.bitrate(),
             192_000,
@@ -1985,13 +2301,13 @@ mod tests {
         // Under congestion (200 kbps path), RED sheds so single-frame Opus budgets
         // 80% of path minus 5 ms header overhead (160_000 - 116_800 = 43_200 bps).
         host.peers[0].estimate = 200_000;
-        assert!(!next_red(true, Some(200_000), 192_000, FRAME_PLUGIN));
+        assert!(!bwe_allows_red(true, Some(200_000), 192_000, FRAME_PLUGIN));
         assert_eq!(host.bitrate(), 43_200);
         // Under severe congestion (100 kbps path), Opus clamps to MIN_BPS with RED off.
         host.peers[0].estimate = 100_000;
         assert_eq!(host.bitrate(), MIN_BPS);
         // 10 ms web path at 100 kbps sheds RED and fits strictly within 100 kbps wire rate.
-        assert!(!next_red(true, Some(100_000), 192_000, FRAME_WEB));
+        assert!(!bwe_allows_red(true, Some(100_000), 192_000, FRAME_WEB));
         let web_opus = effective_bps(Some(100_000), 192_000, FRAME_WEB, false);
         assert_eq!(web_opus, MIN_BPS);
         assert!(wire_bps(web_opus, FRAME_WEB, false) < 100_000);
@@ -2009,7 +2325,7 @@ mod tests {
         // Plugin peer is gated (BWE dropped to MIN_BPS) while browser is actively receiving.
         host.silent_frames = GATE_AFTER_FRAMES;
         host.peers[0].estimate = MIN_BPS;
-        host.peers[1].estimate = bwe_target(192_000, FRAME_WEB) as u32;
+        host.peers[1].estimate = bwe_target(192_000, FRAME_WEB, true) as u32;
         assert_eq!(host.web_bitrate(), 192_000);
         assert_eq!(host.bitrate(), 192_000);
     }
@@ -2062,7 +2378,7 @@ mod tests {
                     let p = &mut host.peers[0];
                     if *now >= p.next {
                         let _ = p.rtc.handle_input(Input::Timeout(*now));
-                        p.next = Host::drain(p, &host.ice, host.cap, *now, host.inst);
+                        p.next = Host::drain(p, &host.ice, host.cap, false, *now, host.inst);
                     }
                     while let Some((local, from, n)) = guest.ice.recv() {
                         // RFC 7983 / RFC 5761: RTP packets have version=2 (128..=191) and PT outside RTCP 64..=95.
@@ -2093,7 +2409,8 @@ mod tests {
                             let input = Input::Receive(*now, r);
                             if p.rtc.accepts(&input) {
                                 let _ = p.rtc.handle_input(input);
-                                p.next = Host::drain(p, &host.ice, host.cap, *now, host.inst);
+                                p.next =
+                                    Host::drain(p, &host.ice, host.cap, false, *now, host.inst);
                             }
                         }
                     }
@@ -2121,7 +2438,7 @@ mod tests {
         };
 
         // 1. Healthy 192 kbps ceiling: RED stays on, full 192 kbps reached, wire <= 85% of BWE target.
-        let est_192 = bwe_target(192_000, FRAME_PLUGIN) as u32;
+        let est_192 = bwe_target(192_000, FRAME_PLUGIN, true) as u32;
         let (wire_192, opus_192, red_192) = measure_wire_bps(192_000, est_192);
         assert!(red_192, "healthy 192 kbps path keeps RED enabled");
         assert_eq!(opus_192, 192_000);
@@ -2131,7 +2448,7 @@ mod tests {
         );
 
         // 2. Healthy 510 kbps ceiling: RED stays on, full 510 kbps reached, wire <= 85% of BWE target.
-        let est_510 = bwe_target(510_000, FRAME_PLUGIN) as u32;
+        let est_510 = bwe_target(510_000, FRAME_PLUGIN, true) as u32;
         let (wire_510, opus_510, red_510) = measure_wire_bps(510_000, est_510);
         assert!(red_510, "healthy 510 kbps path keeps RED enabled");
         assert_eq!(opus_510, 510_000);
@@ -2187,15 +2504,17 @@ mod tests {
             let ((_, _), (mut rx, mut heard)) = crate::rings();
             let mut output = Vec::new();
             let mut fed = 0usize;
+            let t0 = Instant::now();
             for step in 0..rate / 180 {
                 // Feed realistic 48 kHz frames matching wall-clock elapsed time plus 1.5 block prime.
                 let target_fed = (((step as usize + 2) * 180) as u64 * 48_000 / u64::from(rate))
                     .min(48_000) as usize;
                 if target_fed > fed {
+                    let arrival = t0 + Duration::from_secs_f64(fed as f64 / 48_000.0);
                     host.peers[0]
                         .voice
                         .playout
-                        .push(&tone_pcm[fed * CHANNELS..target_fed * CHANNELS]);
+                        .push_at(&tone_pcm[fed * CHANNELS..target_fed * CHANNELS], arrival);
                     fed = target_fed;
                 }
                 host.talk_back(180, rate, &mut rx, &[0.0; 360]);
@@ -2665,6 +2984,8 @@ mod tests {
         assert_eq!(peers[0]["kind"], "plugin");
         assert_eq!(peers[0]["txPkts"], 120);
         assert_eq!(peers[0]["rxPkts"], 80);
+        assert_eq!(peers[0]["opusKbps"], 192);
+        assert_eq!(peers[0]["red"], true);
         assert_eq!(peers[0]["peakPct"], 50);
         assert_eq!(peers[0]["rttMs"], 42);
         assert_eq!(peers[0]["egressLossPct"], 1.5);
@@ -2681,6 +3002,7 @@ mod tests {
         assert_eq!(g["t"], "link");
         assert_eq!(g["ver"], env!("CARGO_PKG_VERSION"));
         assert_eq!(g["capKbps"], 510);
+        assert_eq!(g["red"], true);
         assert_eq!(g["txPkts"], 10);
         assert_eq!(g["rxPkts"], 25);
         assert_eq!(g["peakPct"], 25);
@@ -2731,5 +3053,1002 @@ mod tests {
         assert!(talkers[0].slot >= 1, "slot must never be 0");
         assert_eq!(talkers[1].name, "Andrew");
         assert!(talkers[1].slot >= 1, "slot must never be 0");
+    }
+
+    fn is_media_rtp(data: &[u8]) -> bool {
+        let pt_val = data.get(1).copied().unwrap_or(0) & 0x7f;
+        data.len() >= 12
+            && data[0] & 0xc0 == 0x80
+            && (pt_val == *PT || pt_val == *PT_RED)
+            && data[8..12] != [0, 0, 0, 0]
+    }
+
+    struct TestBrowser {
+        sock: UdpSocket,
+        addr: SocketAddr,
+        rtc: Rtc,
+        next: Instant,
+        connected: bool,
+        buf: Vec<u8>,
+    }
+
+    impl TestBrowser {
+        fn drain_rtc(
+            rtc: &mut Rtc,
+            sock: &UdpSocket,
+            connected: &mut bool,
+            mut on_media: impl FnMut(u64, &[u8]),
+        ) -> Instant {
+            loop {
+                match rtc.poll_output().expect("browser rtc poll") {
+                    Output::Timeout(t) => return t,
+                    Output::Transmit(t) => {
+                        let _ = sock.send_to(&t.contents, t.destination);
+                    }
+                    Output::Event(Event::Connected) => *connected = true,
+                    Output::Event(Event::MediaData(m)) => on_media(m.time.numer(), &m.data),
+                    Output::Event(_) => {}
+                }
+            }
+        }
+
+        fn connect(host: &mut Host, id: &str) -> Self {
+            let now = Instant::now();
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.set_nonblocking(true).unwrap();
+            let addr = sock.local_addr().unwrap();
+            let offer = host.offer(id, true, now).unwrap();
+            let mut rtc = new_rtc(now, false);
+            rtc.add_local_candidate(Candidate::host(addr, "udp").unwrap());
+            let answer = rtc
+                .sdp_api()
+                .accept_offer(SdpOffer::from_sdp_string(&offer).unwrap())
+                .unwrap();
+            let mut connected = false;
+            let next = Self::drain_rtc(&mut rtc, &sock, &mut connected, |_, _| {});
+            host.answer(id, &answer.to_sdp_string());
+            let mut browser = Self {
+                sock,
+                addr,
+                rtc,
+                next,
+                connected,
+                buf: vec![0u8; 2048],
+            };
+            let start = Instant::now();
+            while (!host.has_session(id) || !browser.connected)
+                && start.elapsed() < Duration::from_secs(5)
+            {
+                let t = Instant::now();
+                host.poll(t);
+                browser.step(t, |_, _| true, |_, _| {});
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(host.has_session(id), "host peer {id} failed to connect");
+            assert!(browser.connected, "browser {id} failed to connect");
+            browser
+        }
+
+        fn step(
+            &mut self,
+            now: Instant,
+            mut accept_wire: impl FnMut(&[u8], bool) -> bool,
+            mut on_media: impl FnMut(u64, &[u8]),
+        ) {
+            while let Ok((n, from)) = self.sock.recv_from(&mut self.buf) {
+                let data = &self.buf[..n];
+                let media = is_media_rtp(data);
+                if !accept_wire(data, media) {
+                    continue;
+                }
+                if let Ok(r) = Receive::new(Protocol::Udp, from, self.addr, data) {
+                    let input = Input::Receive(now, r);
+                    if self.rtc.accepts(&input) {
+                        self.rtc.handle_input(input).unwrap();
+                        self.next = Self::drain_rtc(
+                            &mut self.rtc,
+                            &self.sock,
+                            &mut self.connected,
+                            &mut on_media,
+                        );
+                    }
+                }
+            }
+            if now >= self.next {
+                self.rtc.handle_input(Input::Timeout(now)).unwrap();
+                self.next = Self::drain_rtc(
+                    &mut self.rtc,
+                    &self.sock,
+                    &mut self.connected,
+                    &mut on_media,
+                );
+            }
+        }
+    }
+
+    fn stereo_broadband_frame(frames: usize, seed: &mut u32) -> Vec<f32> {
+        (0..frames * CHANNELS)
+            .map(|_| {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 17;
+                *seed ^= *seed << 5;
+                ((*seed as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.25
+            })
+            .collect()
+    }
+
+    fn stereo_440hz_frame(start_frame: usize, frames: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * CHANNELS);
+        for i in 0..frames {
+            let phase = (start_frame + i) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0;
+            out.push(phase.sin() * 0.4);
+            out.push(phase.cos() * 0.4);
+        }
+        out
+    }
+
+    /// Real `str0m` + `opus_rs` E2E verification of the browser 10 ms RED MTU fix:
+    /// - Part A (`256 kbps`, RED on): dropping every 10th real SRTP packet recovers 100%
+    ///   of dropped frames with 0 missing timestamps and 0 PLC loss events.
+    /// - Part B (`510 kbps`, 0% loss): RED starts OFF, wire packets carry full ~510 kbps
+    ///   Opus frames (no `PT_RED`, no 2x halving), and `effective_bps` stays at `510_000`.
+    #[test]
+    fn browser_10ms_red_recovers_100pct_at_256k_and_510k_never_budgets_broken_red() {
+        // Part A: 256 kbps browser with RED active recovers 100% of dropped packets.
+        {
+            let mut host = Host::new(false).unwrap();
+            host.set_cap(256_000);
+            let mut browser = TestBrowser::connect(&mut host, "web-256");
+            assert!(
+                host.peers[0].red,
+                "256 kbps browser must start with RED enabled"
+            );
+            assert!(red_fits(256_000, FRAME_WEB));
+            assert!(!red_fits(510_000, FRAME_WEB));
+
+            let mut now = Instant::now();
+            let mut decode = Decode::new().unwrap();
+            let mut received_times = Vec::new();
+            let mut decoded_l = Vec::new();
+            let mut wire_media_pkts = 0usize;
+            let mut dropped_pkts = 0usize;
+            let zero_lan = [0.0f32; FRAME_WEB * CHANNELS];
+
+            // 1.5 s (150 × 10 ms frames) of real 440 Hz stereo audio.
+            for frame_idx in 0..150usize {
+                let pcm = stereo_440hz_frame(frame_idx * FRAME_WEB, FRAME_WEB);
+                host.audio(&pcm, &zero_lan, 48_000, now);
+                host.poll(now);
+                browser.step(
+                    now,
+                    |_data, media| {
+                        if media {
+                            wire_media_pkts += 1;
+                            // Drop every 10th real SRTP audio packet except the final packet
+                            // (distance-1 RED recovers packet k on packet k+1 arrival).
+                            if wire_media_pkts.is_multiple_of(10) && frame_idx < 149 {
+                                dropped_pkts += 1;
+                                return false;
+                            }
+                        }
+                        true
+                    },
+                    |ts, opus| {
+                        received_times.push(ts);
+                        let samples = decode.run(opus, ts);
+                        decoded_l.extend(samples.iter().step_by(CHANNELS).copied());
+                    },
+                );
+                now += Duration::from_millis(10);
+            }
+            // Flush final in-flight packet.
+            for _ in 0..3 {
+                host.poll(now);
+                browser.step(
+                    now,
+                    |_, _| true,
+                    |ts, opus| {
+                        received_times.push(ts);
+                        let samples = decode.run(opus, ts);
+                        decoded_l.extend(samples.iter().step_by(CHANNELS).copied());
+                    },
+                );
+                now += Duration::from_millis(5);
+            }
+
+            assert!(
+                dropped_pkts >= 14,
+                "expected >= 14 dropped SRTP packets, got {dropped_pkts}"
+            );
+            assert!(
+                received_times.len() >= 148,
+                "expected ~150 decoded frames, got {}",
+                received_times.len()
+            );
+            for pair in received_times.windows(2) {
+                assert_eq!(
+                    pair[1] - pair[0],
+                    FRAME_WEB as u64,
+                    "missing timestamp gap between {} and {}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            assert_eq!(decode.lost_frames, 0, "RED must recover 100% of drops");
+            assert_eq!(decode.loss_events, 0, "zero PLC loss events expected");
+            assert_eq!(decode.decode_errs, 0, "zero Opus decode errors expected");
+            // Verify real 440 Hz tone energy in the steady-state decoded tail.
+            let tail = &decoded_l[decoded_l.len() - 24_000..];
+            let (mut sin, mut cos, mut total) = (0.0f64, 0.0f64, 0.0f64);
+            for (i, &s) in tail.iter().enumerate() {
+                let phase = i as f64 * 440.0 * std::f64::consts::TAU / 48_000.0;
+                sin += f64::from(s) * phase.sin();
+                cos += f64::from(s) * phase.cos();
+                total += f64::from(s).powi(2);
+            }
+            let tone_share = 2.0 * (sin * sin + cos * cos) / tail.len() as f64 / total;
+            assert!(
+                tone_share > 0.90,
+                "expected clean 440 Hz tone after RED recovery, share={tone_share:.3}"
+            );
+        }
+
+        // Part B: 510 kbps browser starts with RED OFF and budgets full 510 kbps (never halved).
+        {
+            let mut host = Host::new(false).unwrap();
+            host.set_cap(510_000);
+            let mut browser = TestBrowser::connect(&mut host, "web-510");
+            assert!(
+                !host.peers[0].red,
+                "510 kbps browser must start with RED OFF (never budget broken RED)"
+            );
+            let est_510 = bwe_target(510_000, FRAME_WEB, false) as u32;
+            let est_510_red = bwe_target(510_000, FRAME_WEB, true) as u32;
+            assert_eq!(
+                effective_bps(Some(est_510), 510_000, FRAME_WEB, false),
+                510_000,
+                "510 kbps browser without RED must not halve Opus bitrate"
+            );
+            assert_eq!(
+                effective_bps(Some(est_510_red), 510_000, FRAME_WEB, true),
+                RED_MAX_OPUS_BPS_WEB,
+                "when RED is enabled on 10 ms browser, Opus must clamp to 256 kbps"
+            );
+
+            let mut now = Instant::now();
+            let mut decode = Decode::new().unwrap();
+            let mut seed = 0x5100_1234u32;
+            let zero_lan = [0.0f32; FRAME_WEB * CHANNELS];
+            let mut red_pt_pkts = 0usize;
+            let mut opus_pt_pkts = 0usize;
+            let mut opus_bytes_total = 0usize;
+            let mut opus_frames = 0usize;
+
+            // Pin the path estimate to cover 510 kbps so this test isolates
+            // RFC 2198 RED MTU enforcement from BWE ramp time.
+            for _ in 0..100 {
+                let pcm = stereo_broadband_frame(FRAME_WEB, &mut seed);
+                host.peers[0].estimate = est_510;
+                host.audio(&pcm, &zero_lan, 48_000, now);
+                host.poll(now);
+                browser.step(
+                    now,
+                    |data, media| {
+                        if media {
+                            let pt = data[1] & 0x7f;
+                            if pt == *PT_RED {
+                                red_pt_pkts += 1;
+                            } else if pt == *PT {
+                                opus_pt_pkts += 1;
+                            }
+                        }
+                        true
+                    },
+                    |ts, opus| {
+                        opus_bytes_total += opus.len();
+                        opus_frames += 1;
+                        let _ = decode.run(opus, ts);
+                    },
+                );
+                now += Duration::from_millis(10);
+            }
+
+            assert_eq!(red_pt_pkts, 0, "510 kbps clean browser must not wrap RED");
+            assert!(
+                opus_pt_pkts >= 95,
+                "expected ~100 bare Opus SRTP packets, got {opus_pt_pkts}"
+            );
+            let avg_opus_bytes = opus_bytes_total / opus_frames.max(1);
+            assert!(
+                avg_opus_bytes >= 500,
+                "expected full ~510 kbps (~637 B) Opus frames, got avg {avg_opus_bytes} B"
+            );
+            assert_eq!(decode.decode_errs, 0);
+        }
+    }
+
+    /// Real `Host` + `Guest` + `str0m` RTCP RR / TWCC test proving adaptive RED:
+    /// - Phase A (0% loss for 8 s virtual time): RTCP reports confirm 0% loss, RED sheds OFF,
+    ///   and measured SRTP wire bytes/sec drop by >= 35%.
+    /// - Phase B (5% real SRTP packet drops for 4 s virtual time): RTCP reports real loss,
+    ///   RED flips ON automatically, and subsequent single-packet drops recover 100%.
+    #[test]
+    fn adaptive_red_sheds_on_clean_link_and_re_enables_on_real_packet_loss() {
+        let mut host = Host::new(false).unwrap();
+        let mut guest = Guest::new(false).unwrap();
+        host.set_cap(256_000);
+        guest.set_cap(256_000);
+        let init_now = Instant::now();
+        let offer = host.offer("plugin", false, init_now).unwrap();
+        let answer = guest.offer(&offer, init_now).unwrap();
+        host.answer("plugin", &answer);
+        let (_, (mut rx, _)) = crate::rings();
+        let start = Instant::now();
+        while (host.live() == 0 || !guest.live()) && start.elapsed() < Duration::from_secs(5) {
+            let t = Instant::now();
+            host.poll(t);
+            guest.poll(t, 48_000, &mut rx);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host.live(), 1);
+        assert!(guest.live());
+        assert_eq!(host.peers[0].effective_cap(host.cap), 320_000);
+        assert_eq!(guest.effective_cap(), 510_000);
+        assert!(host.peers[0].red, "plugin peer starts with RED ON");
+        assert!(guest.red, "guest starts with RED ON");
+
+        let mut now = Instant::now();
+        let mut seed_h = 0x1111_2222u32;
+        let mut seed_g = 0x3333_4444u32;
+        let zero_lan = [0.0f32; FRAME_PLUGIN * CHANNELS];
+        const IP_UDP_BYTES: u64 = 28;
+
+        // Helper: relay 1 × 5 ms frame host <-> guest with optional host->guest media drop filter.
+        #[allow(clippy::too_many_arguments)]
+        fn step_5ms(
+            host: &mut Host,
+            guest: &mut Guest,
+            now: &mut Instant,
+            seed_h: &mut u32,
+            seed_g: &mut u32,
+            zero_lan: &[f32],
+            mut keep_host_to_guest: impl FnMut(&[u8], bool) -> bool,
+            mut on_guest_media: impl FnMut(u64, &[u8]),
+        ) -> u64 {
+            let h_pcm = stereo_broadband_frame(FRAME_PLUGIN, seed_h);
+            let g_pcm = stereo_broadband_frame(FRAME_PLUGIN, seed_g);
+            host.audio(&h_pcm, zero_lan, 48_000, *now);
+            guest.audio(&g_pcm, 48_000, *now);
+            let mut host_media_wire_bytes = 0u64;
+            // Deliver host -> guest UDP datagrams with optional media drop filter.
+            while let Some((local, from, n)) = guest.ice.recv() {
+                let data = &guest.ice.buf[..n];
+                let media = is_media_rtp(data);
+                if media {
+                    host_media_wire_bytes += n as u64 + IP_UDP_BYTES;
+                }
+                if !keep_host_to_guest(data, media) {
+                    continue;
+                }
+                if let Ok(r) = Receive::new(Protocol::Udp, from, local, data) {
+                    let accepted = guest.rtc.as_mut().is_some_and(|(rtc, _)| {
+                        let input = Input::Receive(*now, r);
+                        if rtc.accepts(&input) {
+                            let _ = rtc.handle_input(input);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if accepted {
+                        guest.drain_rtc(*now);
+                        for (pkt, ts) in guest.pending_rx.drain(..) {
+                            on_guest_media(ts, &pkt);
+                        }
+                    }
+                }
+            }
+            // Drive host timers & incoming RTCP/TWCC/media from guest.
+            host.poll(*now);
+            // Drive guest timers (RTCP RR + stats) and deliver any emitted RTCP to host.
+            if let Some((_, next)) = guest.rtc.as_ref()
+                && *now >= *next
+            {
+                if let Some((rtc, _)) = guest.rtc.as_mut() {
+                    let _ = rtc.handle_input(Input::Timeout(*now));
+                }
+                guest.drain_rtc(*now);
+            }
+            host.poll(*now);
+            *now += Duration::from_millis(5);
+            host_media_wire_bytes
+        }
+
+        // Phase A: 8.0 s (1,600 × 5 ms steps) of 0% packet loss.
+        let mut wire_red_on: u64 = 0;
+        let mut wire_red_off: u64 = 0;
+        for step in 0..1_600usize {
+            let b = step_5ms(
+                &mut host,
+                &mut guest,
+                &mut now,
+                &mut seed_h,
+                &mut seed_g,
+                &zero_lan,
+                |_, _| true,
+                |_, _| {},
+            );
+            // Measure 1 s while RED is ON (0.2..1.2 s) and 1 s after RED sheds (7.0..8.0 s).
+            if (40..240).contains(&step) {
+                wire_red_on += b;
+            } else if (1_400..1_600).contains(&step) {
+                wire_red_off += b;
+            }
+        }
+
+        assert!(
+            !host.peers[0].red,
+            "Host RED must shed OFF after 6 s of confirmed 0% loss (calm={}, loss={:?}, remote_lost={})",
+            host.peers[0].red_state.calm_windows,
+            host.peers[0].metrics.egress_loss_pct,
+            host.peers[0].metrics.remote_lost
+        );
+        assert!(
+            !guest.red,
+            "Guest RED must also shed OFF after 6 s of confirmed 0% loss"
+        );
+        assert!(
+            wire_red_on > 0 && wire_red_off * 100 <= wire_red_on * 65,
+            "expected >= 35% wire savings when RED sheds: on={wire_red_on} B/s, off={wire_red_off} B/s"
+        );
+
+        // Phase B: 4.0 s (800 × 5 ms steps) with real 5% SRTP packet drops (every 20th media pkt).
+        let mut phase_b_media = 0usize;
+        let mut phase_b_dropped = 0usize;
+        for _ in 0..800usize {
+            let _ = step_5ms(
+                &mut host,
+                &mut guest,
+                &mut now,
+                &mut seed_h,
+                &mut seed_g,
+                &zero_lan,
+                |_data, media| {
+                    if media {
+                        phase_b_media += 1;
+                        if phase_b_media.is_multiple_of(20) {
+                            phase_b_dropped += 1;
+                            return false;
+                        }
+                    }
+                    true
+                },
+                |_, _| {},
+            );
+        }
+        assert!(phase_b_dropped >= 35, "injected {phase_b_dropped} drops");
+        assert!(
+            host.peers[0].red,
+            "Host RED must re-enable automatically on real 5% packet loss (loss={:?}, remote_lost={}, est={}, desired={}, hold={})",
+            host.peers[0].metrics.egress_loss_pct,
+            host.peers[0].metrics.remote_lost,
+            host.peers[0].estimate,
+            host.peers[0].red_state.desired,
+            host.peers[0].red_state.loss_hold,
+        );
+
+        // Phase C: With RED automatically re-enabled, isolated single-packet drops recover 100%.
+        // First send 2 clean frames so RED history contains the previous frame cleanly.
+        let mut decode = Decode::new().unwrap();
+        for _ in 0..2 {
+            let _ = step_5ms(
+                &mut host,
+                &mut guest,
+                &mut now,
+                &mut seed_h,
+                &mut seed_g,
+                &zero_lan,
+                |_, _| true,
+                |ts, opus| {
+                    let _ = decode.run(opus, ts);
+                },
+            );
+        }
+        decode.lost_frames = 0;
+        decode.loss_events = 0;
+        let mut phase_c_media = 0usize;
+        let mut phase_c_dropped = 0usize;
+        for step in 0..100usize {
+            let _ = step_5ms(
+                &mut host,
+                &mut guest,
+                &mut now,
+                &mut seed_h,
+                &mut seed_g,
+                &zero_lan,
+                |_data, media| {
+                    if media {
+                        phase_c_media += 1;
+                        if phase_c_media.is_multiple_of(10) && step < 98 {
+                            phase_c_dropped += 1;
+                            return false;
+                        }
+                    }
+                    true
+                },
+                |ts, opus| {
+                    let _ = decode.run(opus, ts);
+                },
+            );
+        }
+        assert!(phase_c_dropped >= 9, "dropped {phase_c_dropped} packets");
+        assert_eq!(
+            decode.lost_frames, 0,
+            "re-enabled RED must recover 100% of subsequent isolated drops"
+        );
+        assert_eq!(decode.loss_events, 0);
+    }
+
+    /// 1 real `Host` (`cap = 256_000`) streaming simultaneously to 2 real `str0m` browser
+    /// receivers: Peer B's BWE drops to `120_000 bps` while Peer A stays healthy (`900_000 bps`).
+    /// Per-peer `OpusEncoder` isolates them so Peer A receives full ~256 kbps frames while
+    /// Peer B independently receives throttled frames, and both decode clean 440 Hz stereo audio.
+    #[test]
+    fn per_peer_encoders_isolate_slow_listener_from_fast_listener() {
+        let mut host = Host::new(false).unwrap();
+        host.set_cap(256_000);
+        let mut peer_a = TestBrowser::connect(&mut host, "fast-browser");
+        let mut peer_b = TestBrowser::connect(&mut host, "slow-browser");
+        assert_eq!(host.live(), 2);
+
+        let mut now = Instant::now();
+        let zero_lan = [0.0f32; FRAME_WEB * CHANNELS];
+        let mut dec_a = Decode::new().unwrap();
+        let mut dec_b = Decode::new().unwrap();
+        let mut sizes_a = Vec::new();
+        let mut sizes_b = Vec::new();
+        let mut pcm_a = Vec::new();
+        let mut pcm_b = Vec::new();
+
+        // Pump 1.0 s (100 × 10 ms frames) of real 440 Hz stereo audio with
+        // pinned path estimates to isolate per-peer encoder sizing from BWE ramp time.
+        for frame_idx in 0..100usize {
+            let pcm = stereo_440hz_frame(frame_idx * FRAME_WEB, FRAME_WEB);
+            host.peers[0].estimate = 900_000;
+            host.peers[1].estimate = 120_000;
+            host.audio(&pcm, &zero_lan, 48_000, now);
+            // Re-pin simulated path capacities before draining feedback.
+            host.peers[0].estimate = 900_000;
+            host.peers[1].estimate = 120_000;
+            host.poll(now);
+            peer_a.step(
+                now,
+                |_, _| true,
+                |ts, opus| {
+                    sizes_a.push(opus.len());
+                    pcm_a.extend_from_slice(dec_a.run(opus, ts));
+                },
+            );
+            peer_b.step(
+                now,
+                |_, _| true,
+                |ts, opus| {
+                    sizes_b.push(opus.len());
+                    pcm_b.extend_from_slice(dec_b.run(opus, ts));
+                },
+            );
+            now += Duration::from_millis(10);
+        }
+
+        host.peers[0].estimate = 900_000;
+        host.peers[1].estimate = 120_000;
+        assert_eq!(host.peers[0].opus_bitrate(host.cap), 256_000);
+        assert!(host.peers[1].opus_bitrate(host.cap) <= 40_000);
+        assert_eq!(
+            host.bitrate(),
+            256_000,
+            "Host UI bitrate reflects healthy peer, not stuck at slow peer"
+        );
+
+        assert!(sizes_a.len() >= 90 && sizes_b.len() >= 90);
+        let avg_a = sizes_a[5..].iter().sum::<usize>() / sizes_a[5..].len();
+        let avg_b = sizes_b[5..].iter().sum::<usize>() / sizes_b[5..].len();
+        assert!(
+            avg_a >= 280,
+            "healthy Peer A must receive full ~256 kbps Opus packets (>= 280 B), got avg {avg_a} B"
+        );
+        assert!(
+            avg_b <= 120,
+            "congested Peer B must receive throttled Opus packets (<= 120 B), got avg {avg_b} B"
+        );
+        assert_eq!(dec_a.decode_errs, 0);
+        assert_eq!(dec_b.decode_errs, 0);
+
+        // Both peers decode clean 440 Hz stereo audio (L = sin, R = cos).
+        for (label, pcm) in [("Peer A", &pcm_a), ("Peer B", &pcm_b)] {
+            let tail = &pcm[pcm.len() - 16_000 * CHANNELS..];
+            for ch in 0..CHANNELS {
+                let (mut sin, mut cos, mut total) = (0.0f64, 0.0f64, 0.0f64);
+                let n = tail.len() / CHANNELS;
+                for i in 0..n {
+                    let s = f64::from(tail[i * CHANNELS + ch]);
+                    let phase = i as f64 * 440.0 * std::f64::consts::TAU / 48_000.0;
+                    sin += s * phase.sin();
+                    cos += s * phase.cos();
+                    total += s * s;
+                }
+                let share = 2.0 * (sin * sin + cos * cos) / n as f64 / total;
+                assert!(
+                    share > 0.90,
+                    "{label} ch{ch} 440 Hz purity too low: {share:.3}"
+                );
+            }
+        }
+    }
+
+    /// Real 3-node E2E audio quality test:
+    /// `Guest` (`cap = 256_000` -> auto `510 kbps` uplink) -> `Host` (`cap = 256_000` ->
+    /// `256 kbps` browser mix) -> real `str0m` browser receiver.
+    /// Pumps a real stereo multi-tone chord (220 + 330 + 440 + 880 Hz), aligns latency
+    /// by cross-correlation, and proves SNR >= 24 dB with zero dropouts.
+    #[test]
+    fn guest_510k_to_host_256k_browser_double_encode_preserves_high_snr() {
+        let mut host = Host::new(false).unwrap();
+        let mut guest = Guest::new(false).unwrap();
+        host.set_cap(256_000);
+        guest.set_cap(256_000);
+
+        // Connect Guest (plugin peer) to Host.
+        let init_now = Instant::now();
+        let offer = host.offer("guest-plugin", false, init_now).unwrap();
+        let answer = guest.offer(&offer, init_now).unwrap();
+        host.answer("guest-plugin", &answer);
+        let (_, (mut guest_rx, _)) = crate::rings();
+        let start = Instant::now();
+        while (host.live() == 0 || !guest.live()) && start.elapsed() < Duration::from_secs(5) {
+            let t = Instant::now();
+            host.poll(t);
+            guest.poll(t, 48_000, &mut guest_rx);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(guest.live());
+        assert_eq!(
+            guest.bitrate(),
+            MAX_BPS,
+            "Guest at cap=256k must auto-promote uplink to 510 kbps"
+        );
+
+        // Connect real browser receiver to the same Host.
+        let mut browser = TestBrowser::connect(&mut host, "browser-listener");
+        assert_eq!(host.live(), 2);
+
+        let total_steps = 200usize; // 1.0 s at 5 ms/step (48,000 stereo frames)
+        let total_frames = total_steps * FRAME_PLUGIN;
+        let mut ref_pcm = Vec::with_capacity(total_frames * CHANNELS);
+        for i in 0..total_frames {
+            let t = i as f64 / 48_000.0;
+            let l = 0.22 * (std::f64::consts::TAU * 220.0 * t).sin()
+                + 0.18 * (std::f64::consts::TAU * 330.0 * t).sin()
+                + 0.20 * (std::f64::consts::TAU * 440.0 * t).sin()
+                + 0.15 * (std::f64::consts::TAU * 880.0 * t).sin();
+            let r = 0.18 * (std::f64::consts::TAU * 220.0 * t + 0.4).sin()
+                + 0.22 * (std::f64::consts::TAU * 330.0 * t + 0.8).sin()
+                + 0.15 * (std::f64::consts::TAU * 440.0 * t + 1.2).sin()
+                + 0.20 * (std::f64::consts::TAU * 880.0 * t + 1.6).sin();
+            ref_pcm.push(l as f32);
+            ref_pcm.push(r as f32);
+        }
+
+        let (_, (mut host_rx, mut host_heard)) = crate::rings();
+        let zero_host = [0.0f32; FRAME_PLUGIN * CHANNELS];
+        let zero_lan = [0.0f32; FRAME_PLUGIN * CHANNELS];
+        let mut browser_dec = Decode::new().unwrap();
+        let mut browser_pcm = Vec::new();
+        let t0 = Instant::now();
+
+        for step in 0..total_steps {
+            let deadline = t0 + Duration::from_millis((step as u64 + 1) * 5);
+            if let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                thread::sleep(rem);
+            }
+            let now = Instant::now();
+            let start_s = step * FRAME_PLUGIN * CHANNELS;
+            let chunk = &ref_pcm[start_s..start_s + FRAME_PLUGIN * CHANNELS];
+            // 1. Guest encodes at 510 kbps and sends real SRTP to Host.
+            guest.audio(chunk, 48_000, now);
+            // 2. Host receives Guest SRTP -> decodes into peer.voice.playout.
+            host.poll(now);
+            guest.poll(now, 48_000, &mut guest_rx);
+            // 3. Host mixes Guest voice into browser_pcm (talk_back) and drains host ring.
+            host.talk_back(FRAME_PLUGIN, 48_000, &mut host_rx, &zero_lan);
+            if let Ok(c) = host_heard.read_chunk(host_heard.slots()) {
+                c.commit_all();
+            }
+            // 4. Host encodes 10 ms browser mix at 256 kbps and sends real SRTP to Browser.
+            host.audio(&zero_host, &zero_lan, 48_000, now);
+            host.poll(now);
+            // 5. Browser receives real SRTP and decodes Opus.
+            browser.step(
+                now,
+                |_, _| true,
+                |ts, opus| {
+                    browser_pcm.extend_from_slice(browser_dec.run(opus, ts));
+                },
+            );
+        }
+
+        assert_eq!(browser_dec.lost_frames, 0, "zero lost frames expected");
+        assert_eq!(browser_dec.loss_events, 0, "zero loss events expected");
+        assert_eq!(browser_dec.decode_errs, 0, "zero decode errors expected");
+        let out_frames = browser_pcm.len() / CHANNELS;
+        assert!(
+            out_frames >= 36_000,
+            "expected >= 36,000 decoded browser frames, got {out_frames}"
+        );
+
+        // Cross-correlate steady-state window (100 ms = 4,800 frames) within the physical
+        // end-to-end latency range (0..50 ms) to align codec + playout lag (including
+        // sub-sample fractional offset from StreamPlayout's Slip resampler).
+        let win = 4_800usize;
+        let out_start = out_frames - win - 240;
+        let mut best_lag = 0usize;
+        let mut best_corr = f64::NEG_INFINITY;
+        for lag in 0..=2_400usize.min(out_start) {
+            let ref_start = out_start - lag;
+            let mut corr = 0.0f64;
+            for i in (0..win).step_by(4) {
+                corr += f64::from(browser_pcm[(out_start + i) * CHANNELS])
+                    * f64::from(ref_pcm[(ref_start + i) * CHANNELS]);
+            }
+            if corr > best_corr {
+                best_corr = corr;
+                best_lag = lag;
+            }
+        }
+        // Fine-tune integer lag +/- 8 samples at full resolution.
+        let lo = best_lag.saturating_sub(8);
+        let hi = (best_lag + 8).min(out_start);
+        best_corr = f64::NEG_INFINITY;
+        for lag in lo..=hi {
+            let ref_start = out_start - lag;
+            let mut corr = 0.0f64;
+            for i in 0..win {
+                corr += f64::from(browser_pcm[(out_start + i) * CHANNELS])
+                    * f64::from(ref_pcm[(ref_start + i) * CHANNELS]);
+            }
+            if corr > best_corr {
+                best_corr = corr;
+                best_lag = lag;
+            }
+        }
+
+        // Fine-tune fractional sub-sample delay and micro-slip within StreamPlayout's
+        // +/-0.2% PI clock-drift tracking band so OS sleep jitter cannot mask codec SNR.
+        let chord_at = |t: f64, ch: usize| -> f64 {
+            if ch == 0 {
+                0.22 * (std::f64::consts::TAU * 220.0 * t).sin()
+                    + 0.18 * (std::f64::consts::TAU * 330.0 * t).sin()
+                    + 0.20 * (std::f64::consts::TAU * 440.0 * t).sin()
+                    + 0.15 * (std::f64::consts::TAU * 880.0 * t).sin()
+            } else {
+                0.18 * (std::f64::consts::TAU * 220.0 * t + 0.4).sin()
+                    + 0.22 * (std::f64::consts::TAU * 330.0 * t + 0.8).sin()
+                    + 0.15 * (std::f64::consts::TAU * 440.0 * t + 1.2).sin()
+                    + 0.20 * (std::f64::consts::TAU * 880.0 * t + 1.6).sin()
+            }
+        };
+        let mut best_lag_f = best_lag as f64;
+        let mut best_ratio = 1.0f64;
+        let mut best_err = f64::INFINITY;
+        for r_step in -20..=20 {
+            let ratio = 1.0 + r_step as f64 * 0.0001;
+            for k in -20..=20 {
+                let lag_f = best_lag as f64 + k as f64 * 0.05;
+                let mut err = 0.0f64;
+                for i in (0..win).step_by(8) {
+                    let t = (out_start as f64 + i as f64 * ratio - lag_f) / 48_000.0;
+                    let e = f64::from(browser_pcm[(out_start + i) * CHANNELS]) - chord_at(t, 0);
+                    err += e * e;
+                }
+                if err < best_err {
+                    best_err = err;
+                    best_lag_f = lag_f;
+                    best_ratio = ratio;
+                }
+            }
+        }
+
+        for ch in 0..CHANNELS {
+            let mut sig_pow = 0.0f64;
+            let mut err_pow = 0.0f64;
+            for i in 0..win {
+                let t = (out_start as f64 + i as f64 * best_ratio - best_lag_f) / 48_000.0;
+                let r = chord_at(t, ch);
+                let g = f64::from(browser_pcm[(out_start + i) * CHANNELS + ch]);
+                let e = g - r;
+                sig_pow += r * r;
+                err_pow += e * e;
+            }
+            let snr_db = 10.0 * (sig_pow / err_pow.max(1e-18)).log10();
+            assert!(
+                snr_db >= 24.0,
+                "Guest 510k -> Host 256k browser double-encode ch{ch} SNR {snr_db:.2} dB < 24 dB (lag={best_lag_f:.2}, ratio={best_ratio:.5})"
+            );
+        }
+    }
+
+    /// Real `str0m` UDP functional test for the remaining Phase 1 edge cases:
+    /// 1. Guest → Host uplink RED sheds on clean 0% loss, then re-enables
+    ///    automatically under real 5% SRTP packet drops on the guest uplink.
+    /// 2. Live `256k -> 510k -> 256k` cap transitions on a browser peer keep
+    ///    shed RED off until loss and clamp Opus to 256k during a loss hold.
+    /// 3. Negative 24-bit RTCP `packets_lost` (`>= 0x80_0000`, decoded unsigned
+    ///    by `str0m`) never triggers false RED or disables genuine loss tracking.
+    #[test]
+    fn guest_uplink_loss_cap_transitions_and_rtcp_negative_lost_guard() {
+        let mut host = Host::new(false).unwrap();
+        host.set_cap(256_000);
+        let mut guest = Guest::new(false).unwrap();
+        guest.set_cap(256_000);
+
+        let init_now = Instant::now();
+        let offer = host.offer("plugin-uplink", false, init_now).unwrap();
+        let answer = guest.offer(&offer, init_now).unwrap();
+        host.answer("plugin-uplink", &answer);
+
+        let ((_, _), (mut g_rx, mut g_heard)) = crate::rings();
+        let start = Instant::now();
+        while (host.live() == 0 || !guest.live()) && start.elapsed() < Duration::from_secs(5) {
+            let t = Instant::now();
+            host.poll(t);
+            guest.poll(t, 48_000, &mut g_rx);
+            if let Ok(chunk) = g_heard.read_chunk(g_heard.slots()) {
+                chunk.commit_all();
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host.live(), 1);
+        assert!(guest.live());
+
+        let mut now = Instant::now();
+        let mut seed_h = 0x1111_2222u32;
+        let mut seed_g = 0x3333_4444u32;
+        let zero_lan = [0.0f32; FRAME_PLUGIN * CHANNELS];
+
+        #[allow(clippy::too_many_arguments)]
+        fn step_5ms(
+            host: &mut Host,
+            guest: &mut Guest,
+            g_rx: &mut rtrb::Producer<f32>,
+            g_heard: &mut rtrb::Consumer<f32>,
+            now: &mut Instant,
+            seed_h: &mut u32,
+            seed_g: &mut u32,
+            zero_lan: &[f32],
+            mut keep_guest_to_host: impl FnMut(&[u8], bool) -> bool,
+        ) {
+            let h_pcm = stereo_broadband_frame(FRAME_PLUGIN, seed_h);
+            let g_pcm = stereo_broadband_frame(FRAME_PLUGIN, seed_g);
+            host.audio(&h_pcm, zero_lan, 48_000, *now);
+            guest.audio(&g_pcm, 48_000, *now);
+            // Poll guest first so all guest->host RTP/RTCP packets (both immediate
+            // and timeout-driven) sit in `host.ice` before we apply the drop filter.
+            guest.poll(*now, 48_000, g_rx);
+            if let Ok(chunk) = g_heard.read_chunk(g_heard.slots()) {
+                chunk.commit_all();
+            }
+            // Deliver guest -> host datagrams with optional media drop filter.
+            while let Some((local, from, n)) = host.ice.recv() {
+                let data = &host.ice.buf[..n];
+                let media = is_media_rtp(data);
+                if !keep_guest_to_host(data, media) {
+                    continue;
+                }
+                if let Ok(r) = Receive::new(Protocol::Udp, from, local, data) {
+                    let input = Input::Receive(*now, r);
+                    let gated_web = host.is_gated(true);
+                    let gated_plugin = host.is_gated(false);
+                    for p in &mut host.peers {
+                        if p.rtc.accepts(&input) {
+                            p.dead |= p.rtc.handle_input(input).is_err();
+                            let gated = if p.web { gated_web } else { gated_plugin };
+                            p.next = Host::drain(p, &host.ice, host.cap, gated, *now, host.inst);
+                            break;
+                        }
+                    }
+                }
+            }
+            // Drive host timers (RTCP RR + stats) now that `host.ice` is drained.
+            host.poll(*now);
+            *now += Duration::from_millis(5);
+        }
+
+        // Phase A: 8.0 s clean -> Guest uplink RED sheds OFF.
+        for _ in 0..1_600 {
+            step_5ms(
+                &mut host,
+                &mut guest,
+                &mut g_rx,
+                &mut g_heard,
+                &mut now,
+                &mut seed_h,
+                &mut seed_g,
+                &zero_lan,
+                |_, _| true,
+            );
+        }
+        assert!(
+            !guest.red,
+            "Guest uplink RED must shed OFF after 6 s of 0% loss"
+        );
+
+        // Phase B: 4.0 s with real 5% SRTP packet drops on Guest -> Host uplink.
+        let mut g2h_media = 0usize;
+        let mut g2h_dropped = 0usize;
+        for _ in 0..800 {
+            step_5ms(
+                &mut host,
+                &mut guest,
+                &mut g_rx,
+                &mut g_heard,
+                &mut now,
+                &mut seed_h,
+                &mut seed_g,
+                &zero_lan,
+                |_, media| {
+                    if media {
+                        g2h_media += 1;
+                        if g2h_media.is_multiple_of(20) {
+                            g2h_dropped += 1;
+                            return false;
+                        }
+                    }
+                    true
+                },
+            );
+        }
+        assert!(
+            g2h_dropped >= 35,
+            "injected {g2h_dropped} guest->host drops"
+        );
+        assert!(
+            guest.red,
+            "Guest uplink RED must re-enable on real 5% guest->host packet loss (loss={:?}, lost={})",
+            guest.metrics.egress_loss_pct, guest.metrics.remote_lost
+        );
+
+        // Cap-transition & negative-24-bit RTCP guard checks on RedState / browser Peer.
+        let mut st = RedState::new(256_000, FRAME_WEB);
+        for _ in 0..RED_CALM_SHED_WINDOWS {
+            st.on_stats(Some(0.0), 0);
+        }
+        assert!(!st.desired, "RED must shed after 3 clean windows");
+        // Negative 24-bit RTCP cumulative lost (e.g. -1 == 0x00ff_ffff) must be ignored.
+        st.on_stats(Some(0.0), 0x00ff_ffff);
+        assert!(
+            !st.desired && st.loss_hold == 0 && st.last_seen_remote_lost == 0,
+            "negative 24-bit RTCP lost must not trigger RED or poison watermark"
+        );
+        // Cap transition 256k -> 510k -> 256k while shed keeps RED off until real loss.
+        st.on_cap_change(MAX_BPS, FRAME_WEB);
+        st.on_cap_change(256_000, FRAME_WEB);
+        assert!(!st.desired, "cap transition while shed must keep RED off");
+        // Subsequent genuine positive loss still triggers RED cleanly.
+        st.on_stats(Some(0.0), 1);
+        assert!(
+            st.desired && st.loss_hold == RED_LOSS_HOLD_WINDOWS,
+            "genuine loss after negative RTCP value must still re-enable RED"
+        );
+        // Switching browser cap to 510k during loss hold keeps RED active and clamps Opus to 256k.
+        st.on_cap_change(MAX_BPS, FRAME_WEB);
+        assert!(
+            st.desired,
+            "loss hold must keep RED desired across cap change"
+        );
+        assert_eq!(
+            effective_bps(Some(2_000_000), MAX_BPS, FRAME_WEB, true),
+            RED_MAX_OPUS_BPS_WEB,
+            "browser Opus must clamp to 256k while RED is held active at 510k cap"
+        );
     }
 }

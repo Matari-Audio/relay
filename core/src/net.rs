@@ -348,14 +348,21 @@ impl Session {
                         peer.seen = now;
                     } else if self.peers.len() + self.rtc.as_ref().map_or(0, Host::len) < MAX_PEERS
                     {
-                        let rate = shared.rate.load(Relaxed).max(48_000) as usize;
+                        let raw_rate = shared.rate.load(Relaxed).max(8_000);
+                        let rate = raw_rate as usize;
                         // 5 ms initial LAN floor (240 frames @ 48 kHz), up to 100 ms cap.
                         let min_lan = (rate / 200).max(180);
                         let max_lan = (rate / 10).max(min_lan * 2);
+                        let mut playout = StreamPlayout::new(min_lan, max_lan);
+                        playout.set_sample_rate(raw_rate);
+                        let host_block = shared.block.load(Relaxed) as usize;
+                        if host_block > 0 {
+                            playout.set_block_frames(host_block);
+                        }
                         self.peers.push(LanPeer {
                             addr: from,
                             seen: now,
-                            playout: StreamPlayout::new(min_lan, max_lan),
+                            playout,
                             down: None,
                         });
                     }
@@ -370,7 +377,7 @@ impl Session {
                             Some(r) => r.run(&input, &mut self.converted),
                             None => self.converted.extend_from_slice(&input),
                         }
-                        peer.playout.push(&self.converted);
+                        peer.playout.push_at(&self.converted, now);
                     }
                 }
                 (Role::Join, wire::AUDIO)
@@ -465,7 +472,18 @@ impl Session {
                         });
                     }
                 }
+                let host_block = shared.block.load(Relaxed) as usize;
+                let host_rate = shared.rate.load(Relaxed);
+                for peer in &mut self.peers {
+                    if host_rate > 0 {
+                        peer.playout.set_sample_rate(host_rate);
+                    }
+                    if host_block > 0 {
+                        peer.playout.set_block_frames(host_block);
+                    }
+                }
                 let internet = self.rtc.as_mut().map_or(0, |h| {
+                    h.set_host_block(host_block, host_rate);
                     h.poll(now);
                     for (id, candidate, ufrag) in h.trickle() {
                         if let Some(signal) = &self.signal {
@@ -1839,5 +1857,118 @@ mod tests {
             wakes.load(Relaxed) > before_down,
             "clearing talkers must wake UI"
         );
+    }
+
+    #[test]
+    fn session_host_512_and_1024_block_real_webrtc_talkback_zero_startup_underruns() {
+        for block in [512usize, 1024] {
+            let now = Instant::now();
+            let hs = Shared::new();
+            hs.rate.store(48_000, Relaxed);
+            hs.block.store(block as u32, Relaxed);
+            hs.bitrate_cap.store(256_000, Relaxed);
+            let mut host = Session::build(&hs, Role::Share, false).unwrap();
+
+            let js = Shared::new();
+            js.rate.store(48_000, Relaxed);
+            js.block.store(block as u32, Relaxed);
+            js.bitrate_cap.store(256_000, Relaxed);
+            let mut join = Session::build(&js, Role::Join, false).unwrap();
+
+            let sdp = host.rtc.as_mut().unwrap().offer("1", false, now).unwrap();
+            let answer = join.guest.as_mut().unwrap().offer(&sdp, now).unwrap();
+            host.rtc.as_mut().unwrap().answer("1", &answer);
+
+            let ((mut h_tx_in, mut htx), (mut hrx, h_rx_out)) = crate::rings();
+            let ((mut j_tx_in, mut jtx), (mut jrx, _j_rx_out)) = crate::rings();
+            let mut playout = crate::Playout::new(h_rx_out);
+
+            // Establish real DTLS/SRTP WebRTC session on loopback UDP.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (host.rtc.as_ref().unwrap().live() == 0 || !join.guest.as_ref().unwrap().live())
+                && Instant::now() < deadline
+            {
+                host.step(&hs, &mut htx, &mut hrx);
+                join.step(&js, &mut jtx, &mut jrx);
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(host.rtc.as_ref().unwrap().live(), 1);
+            assert!(join.guest.as_ref().unwrap().live());
+
+            // Pump 1.0 s of real 440 Hz stereo audio at the exact DAW block cadence
+            // (512 or 1024 samples) and render host return audio through Playout(host_clocked=true).
+            let start = Instant::now();
+            let mut host_blocks = 0usize;
+            let mut guest_frames = 0usize;
+            let mut active_blocks = 0usize;
+            let mut tail_energy = 0.0_f64;
+            let mut tail_frames = 0usize;
+            let mut left = vec![0.0_f32; block];
+            let mut right = vec![0.0_f32; block];
+
+            while start.elapsed() < Duration::from_secs(1) {
+                let due_frames = (start.elapsed().as_secs_f64() * 48_000.0) as usize;
+                // Guest sends continuous 440 Hz stereo tone in 5 ms (240-frame) bursts.
+                while guest_frames + 240 <= due_frames {
+                    if let Ok(chunk) = j_tx_in.write_chunk_uninit(240 * CHANNELS) {
+                        let base = guest_frames;
+                        chunk.fill_from_iter((0..240).flat_map(|i| {
+                            let s = ((base + i) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0)
+                                .sin()
+                                * 0.5;
+                            [s, s]
+                        }));
+                        guest_frames += 240;
+                    } else {
+                        break;
+                    }
+                }
+                // Host DAW runs at exact `block` (512 or 1024) intervals.
+                while (host_blocks + 1) * block <= due_frames {
+                    if let Ok(chunk) = h_tx_in.write_chunk_uninit(block * CHANNELS) {
+                        chunk.fill_from_iter(std::iter::repeat(0.0));
+                    }
+                    host.step(&hs, &mut htx, &mut hrx);
+                    left.fill(0.0);
+                    right.fill(0.0);
+                    if playout.render_with_mode(&mut left, &mut right, true) {
+                        active_blocks += 1;
+                        if active_blocks > 3 {
+                            for &s in &left {
+                                tail_energy += f64::from(s * s);
+                            }
+                            tail_frames += block;
+                        }
+                    }
+                    host_blocks += 1;
+                }
+                host.step(&hs, &mut htx, &mut hrx);
+                join.step(&js, &mut jtx, &mut jrx);
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            let rms = (tail_energy / tail_frames.max(1) as f64).sqrt();
+            assert!(
+                active_blocks >= 10 && rms > 0.20,
+                "block={block}: expected live return audio, active_blocks={active_blocks} rms={rms:.4}"
+            );
+            assert_eq!(
+                playout.underruns, 0,
+                "block={block}: host return Playout had startup/steady underruns"
+            );
+            let host_rtc = host.rtc.as_mut().unwrap();
+            let stats = host_rtc.link_stats(48_000, 0, playout.underruns);
+            assert_eq!(
+                stats["peers"][0]["underruns"].as_u64(),
+                Some(0),
+                "block={block}: peer StreamPlayout had startup/steady underruns: {stats}"
+            );
+            let min_expected_target = block.next_multiple_of(64) + 64;
+            let actual_target = host_rtc.peer_playout_target(0).unwrap();
+            assert!(
+                actual_target >= min_expected_target,
+                "block={block}: peer StreamPlayout target {actual_target} < expected host-block floor {min_expected_target}"
+            );
+        }
     }
 }

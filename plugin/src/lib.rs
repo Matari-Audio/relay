@@ -28,13 +28,12 @@ pub enum Mode {
     Join,
 }
 
-/// The ceiling for internet audio. Opus adapts below it to the slowest
-/// listener's connection.
+/// The ceiling for internet audio. Opus adapts independently per listener.
 #[derive(ParamEnum, Debug)]
 pub enum Quality {
     #[name = "510 kbps"]
     Max,
-    #[name = "192 kbps"]
+    #[name = "256 kbps"]
     High,
     #[name = "128 kbps"]
     Medium,
@@ -46,7 +45,7 @@ impl Quality {
     pub fn bps(&self) -> u32 {
         match self {
             Self::Max => relay_core::MAX_BPS,
-            Self::High => 192_000,
+            Self::High => 256_000,
             Self::Medium => 128_000,
             Self::Low => 64_000,
         }
@@ -86,7 +85,7 @@ pub struct RelayParams {
     #[param(
         name = "Internet quality",
         default = 1,
-        desc = "Maximum Opus bitrate for internet streaming; adapts down to the slowest listener"
+        desc = "Maximum Opus bitrate for internet streaming; adapts independently per listener"
     )]
     pub quality: EnumParam<Quality>,
     #[param(
@@ -488,9 +487,9 @@ mod state {
     }
 
     #[test]
-    fn default_room_connects_automatically_at_192_kbps() {
+    fn default_room_connects_automatically_at_256_kbps() {
         let p = PluginShell::create();
-        assert_eq!(p.params().quality.value().bps(), 192_000);
+        assert_eq!(p.params().quality.value().bps(), 256_000);
         assert!(matches!(p.params().mode.value(), Mode::Share));
     }
 

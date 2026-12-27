@@ -5,8 +5,8 @@ Three paths. The operator runs signaling only; audio never touches it.
 | Path | Transport | Audio |
 |---|---|---|
 | Plugin ↔ plugin, same LAN | UDP, port 17492+ | f32 PCM, lossless |
-| Plugin ↔ plugin, internet | WebRTC (str0m) | Opus 48 kHz stereo, 192 kbps default ceiling (up to 510 kbps), 5 ms CELT frames + RFC 2198 RED |
-| Plugins → browser | WebRTC | host and joined-plugin mix (10 ms CELT + RFC 2198 RED) |
+| Plugin ↔ plugin, internet | WebRTC (str0m) | Opus 48 kHz stereo, 256 kbps default **High** tier (320 kbps host→plugin, 510 kbps guest→host; up to 510 kbps), 5 ms CELT frames + adaptive RFC 2198 RED |
+| Plugins → browser | WebRTC | host and joined-plugin mix (10 ms CELT, 256 kbps default + adaptive RFC 2198 RED) |
 
 ## Automatic plugin rooms
 
@@ -169,23 +169,33 @@ Audio reordering waits for at most two packets or 12 ms before moving past a
 missing packet; isolated single-packet drops are recovered losslessly on the
 very next packet via RFC 2198 RED without stalling playout. Contiguous audio
 is delivered immediately. Both the audio-thread playout and per-source host
-return playout use PI-controlled `Slip` clock-drift compensation and smooth
+return playout use PI-controlled `Slip` clock-drift compensation, proactive
+fill/jitter headroom sizing (propagating the host DAW's real audio block size
+so 512- and 1024-sample hosts prime without startup underruns), and smooth
 3 ms cosine underrun fades, while recognizing sender silence gating without
 inflating latency.
 
 Plugin decoders accept mono and stereo Opus. Missing single-frame packets
 covering up to 60 ms use the native decoder's concealment when the next packet
 arrives, without adding a recovery wait. Longer gaps, including intentional silence, add no concealment
-backlog. Both Host and Guest run TWCC/REMB bandwidth estimation with wire-rate
-budgeting (probing up to `(2 × ceiling + packet_overhead) / 0.8` so 100% of
-192/256/510 kbps plus RFC 2198 RED and IP/UDP/RTP/SRTP headers is reachable on
-healthy links, dividing `0.8 × estimate - overhead` by 2 while RED is active,
-and shedding RED via `set_red_send(false)` with hysteresis when per-frame Opus
-would drop below 32 kbps) and gate sustained silence (300 ms), keeping the
-encoder and RTP clock running for immediate resumption. An ICE disconnection
-gets five seconds on plugins (on top of `str0m`'s STUN consent retries) and
-eight seconds in browsers to recover before reconnecting; a previously live
-browser session that reaches `failed` automatically retries instead of stopping.
+backlog. Each live peer on the Host owns its own `OpusEncoder`, so one slow
+listener never throttles healthier peers. Default **High** quality (`256 kbps`
+cap) runs browsers at 256 kbps, plugin peers at 320 kbps, and Guest→Host
+uplinks at 510 kbps (eliminating double-encode degradation on browser mixes
+while still respecting lower explicit 128/64 kbps ceilings). Both Host and Guest
+run TWCC/REMB bandwidth estimation with RED-aware wire-rate budgeting:
+RFC 2198 RED is capped at 256 kbps on 10 ms browser frames (510 kbps on 5 ms
+plugin frames) so combined packets always stay within `str0m`'s 1,120 B RTP
+MTU ceiling, sheds automatically after three consecutive 2 s RTCP windows at
+0% loss (~45% upload savings on clean links), re-enables within one 2 s stats
+window with 10 s hold hysteresis when RTCP reports `>= 0.5%` loss or lost
+packets, and sheds below 32 kbps per-frame Opus on constrained links. Sustained
+silence (300 ms)
+is gated while keeping the encoder and RTP clock running for immediate
+resumption. An ICE disconnection gets five seconds on plugins (on top of
+`str0m`'s STUN consent retries) and eight seconds in browsers to recover before
+reconnecting; a previously live browser session that reaches `failed`
+automatically retries instead of stopping.
 
 The browser answer explicitly requests Opus stereo (`stereo=1`). Browser
 listeners can toggle between **Voice** mode (96 kbps, no in-band FEC so Opus

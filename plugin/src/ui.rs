@@ -478,7 +478,7 @@ fn build(ui: &mut Ui, v: &mut Relay) -> El {
         } else {
             String::new()
         };
-        let labels = [510, 192, 128, 64].map(|cap| format!("{rate}{cap}k"));
+        let labels = [510, 256, 128, 64].map(|cap| format!("{rate}{cap}k"));
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         let quality_id = v.p.id(P::Quality);
         let quality_desc = v.p.hints(P::Quality).description;

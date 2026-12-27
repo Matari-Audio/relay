@@ -8,8 +8,8 @@ gain and mute control in the sharing plugin; turn off **THRU** for an FX return.
 | To | How | Audio |
 |---|---|---|
 | Another RELAY on your LAN | UDP, found by room name over mDNS | 32-bit float PCM, no codec |
-| Another RELAY over the internet | WebRTC | Opus, 192 kbps default ceiling, self-sizing jitter buffer |
-| Anyone's browser | `relay.matari-audio.com/<room>` | Opus, 192 kbps default ceiling, nothing to install |
+| Another RELAY over the internet | WebRTC | Opus, 256 kbps default ceiling (320 kbps plugin-to-plugin, 510 kbps guest uplink), self-sizing jitter buffer |
+| Anyone's browser | `relay.matari-audio.com/<room>` | Opus, 256 kbps default ceiling, nothing to install |
 
 No account. The only server is a Cloudflare Durable Object that introduces
 the two ends; audio never passes through it. LAN PCM is currently unencrypted;
@@ -75,15 +75,18 @@ unreachable route does not delay a working address by its full timeout.
 TURN remains optional for browser listeners and is not implemented in the
 native plugins. Neither IPv6 nor TURN guarantees access through every firewall.
 
-New plugin instances default to a 192 kbps internet quality ceiling (64, 128,
-192 or 510 kbps). Saved quality settings keep their positions; the former
-256 kbps step now uses 192 kbps. The ceiling adapts down for slower listeners.
-Click the bitrate readout in Share or Join to cycle the ceiling during
-playback, without reconnecting. Share controls the stream it sends to listeners;
-Join controls its outgoing return audio. LAN audio stays lossless.
-At 192 kbps, encoded music uses about 86.4 MB per listener-hour before network
-headers, 62% less than 510 kbps. Direct P2P audio uses the host's upload and
-listener's download, with no Cloudflare media bandwidth charge.
+New plugin instances default to a 256 kbps internet quality ceiling (64, 128,
+256 or 510 kbps). Saved quality settings keep their positions; the default step
+serves browser listeners up to 256 kbps, plugin peers up to 320 kbps, and
+guest-to-host uplinks up to 510 kbps. Each listener gets its own encoder so a
+slow connection only adapts down for that listener. Click the bitrate readout in
+Share or Join to cycle the ceiling during playback, without reconnecting. Share
+controls the stream it sends to listeners; Join controls its outgoing return
+audio. LAN audio stays lossless. At 256 kbps, encoded music uses about 115.2 MB
+per listener-hour before network headers (50% less than 510 kbps), and adaptive
+RED sheds backup copies on clean links to save ~45% upload bandwidth. Direct P2P
+audio uses the host's upload and listener's download, with no Cloudflare media
+bandwidth charge.
 
 For connection troubleshooting, run `await relayDiagnostics()` in the listen
 page's browser console. It reports setup milestones, selected candidate types,
