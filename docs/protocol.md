@@ -162,8 +162,8 @@ encoder and RTP clock running for immediate resumption. An ICE disconnection
 gets two seconds to recover before reconnecting.
 
 The browser answer explicitly requests Opus stereo (`stereo=1`). Browser
-listeners can toggle between **Voice** mode (mono 48 kbps, AEC/NS/AGC, 30 ms
-jitter target, direct `<audio>` playback on 1:1 desktop to preserve Chromium
+listeners can toggle between **Voice** mode (96 kbps, no in-band FEC so Opus
+stays in its music mode, AEC/NS/AGC, 30 ms jitter target, direct `<audio>` playback on 1:1 desktop to preserve Chromium
 AEC3) and **Studio** mode (headphones: stereo 256 kbps, raw capture without
 AEC/NS/AGC/DTX, 15 ms jitter target).
 

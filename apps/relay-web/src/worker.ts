@@ -64,7 +64,7 @@ async function diagnose(req: Request, room: string): Promise<Response> {
   let body: unknown;
   try { body = JSON.parse(await req.text()); } catch { /* rejected below */ }
   if (!body || typeof body !== "object" || Array.isArray(body)) return new Response(null, { status: 400 });
-  const seen = Object.fromEntries(Object.entries(body).slice(0, 40).flatMap(([k, v]) =>
+  const seen = Object.fromEntries(Object.entries(body).slice(0, 60).flatMap(([k, v]) =>
     /^[a-zA-Z]{1,24}$/.test(k) && (v === null || ["string", "number", "boolean"].includes(typeof v))
       ? [[k, typeof v === "string" ? v.slice(0, 300) : v]] : []));
   console.log(JSON.stringify({ ev: "client", name: room, ...origin(req), seen }));

@@ -81,7 +81,8 @@ test("early answers preserve candidate order, legacy relay gathering and stale-c
     ["transport", { type: "transport", selectedCandidatePairId: "pair" }],
     ["pair", { type: "candidate-pair", currentRoundTripTime: 0.023, localCandidateId: "local", remoteCandidateId: "remote" }],
     ["local", { candidateType: "srflx" }], ["remote", { candidateType: "host" }],
-    ["audio", { type: "inbound-rtp", kind: "audio", jitter: 0.004, jitterBufferDelay: 0.08,
+    ["probe", { type: "inbound-rtp", kind: "audio", packetsReceived: 30, bytesReceived: 0 }],
+    ["audio", { type: "inbound-rtp", bytesReceived: 5000, kind: "audio", jitter: 0.004, jitterBufferDelay: 0.08,
       jitterBufferEmittedCount: 2, packetsReceived: 100, packetsLost: 2 }],
   ]);
   const diagnostics = await modern.context.window.relayDiagnostics();
@@ -89,6 +90,7 @@ test("early answers preserve candidate order, legacy relay gathering and stale-c
   assert.equal(diagnostics.jitterMs, 4);
   assert.equal(diagnostics.jitterBufferMs, 40);
   assert.equal(diagnostics.localCandidate, "srflx");
+  assert.equal(diagnostics.packetsReceived, 100, "reads the sound, not the host's empty probe stream");
   assert.equal(diagnostics.packetsLost, 2);
 
   const legacy = page();

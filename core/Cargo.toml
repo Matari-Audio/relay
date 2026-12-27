@@ -13,7 +13,7 @@ rtrb = "0.4"
 rubato = { version = "5", default-features = false }
 sha2 = "0.10"
 str0m = { version = "0.24", default-features = false, features = ["rust-crypto"] }
-opus-rs = "0.1.34"
+opus-rs = "0.1.42"
 mdns-sd = { version = "0.21", default-features = false }
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

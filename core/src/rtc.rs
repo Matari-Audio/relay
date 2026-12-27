@@ -1863,6 +1863,34 @@ mod tests {
         );
     }
 
+    /// Browsers send speech in Opus hybrid mode. The packets are libopus's, of
+    /// a 300 Hz tone, 10 ms each, so our decoder is held to someone else's encoder.
+    #[test]
+    fn hybrid_voice_packets_from_libopus_decode_cleanly() {
+        let mut rest: &[u8] = include_bytes!("testdata/hybrid-10ms-300hz.opus-packets");
+        let mut decode = Decode::new().unwrap();
+        let (mut heard, mut time) = (Vec::new(), 0);
+        while let Some((len, tail)) = rest.split_first_chunk::<2>() {
+            let (packet, next) = tail.split_at(usize::from(u16::from_le_bytes(*len)));
+            assert!((12..16).contains(&(packet[0] >> 3)), "fixture is hybrid");
+            heard.extend(decode.run(packet, time).iter().step_by(CHANNELS).copied());
+            time += 480;
+            rest = next;
+        }
+        assert_eq!(heard.len() as u64, time);
+        // Whole tone periods after the codec settles; what is not tone is noise.
+        let steady = &heard[9_600..];
+        let (mut sin, mut cos, mut total) = (0.0f64, 0.0f64, 0.0f64);
+        for (i, &s) in steady.iter().enumerate() {
+            let phase = i as f64 * std::f64::consts::TAU / 160.0;
+            sin += f64::from(s) * phase.sin();
+            cos += f64::from(s) * phase.cos();
+            total += f64::from(s).powi(2);
+        }
+        let share = 2.0 * (sin * sin + cos * cos) / steady.len() as f64 / total;
+        assert!(share > 0.99, "tone is {share:.3} of the energy");
+    }
+
     #[test]
     fn mono_decode_conceals_short_loss_without_queueing_dtx_silence() {
         let mut enc = OpusEncoder::new(48_000, 1, Application::RestrictedLowDelay).unwrap();

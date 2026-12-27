@@ -54,24 +54,37 @@ async function reportRoutes(step, conn) {
     const type = (kind) => [...new Set(stats.filter((s) => s.type === kind)
       .map((c) => `${c.candidateType}/${c.protocol}`))].join(" ");
     const d = await window.relayDiagnostics();
+    // Change since the last report: how much of the sound was real.
+    const now = heard(stats) ?? {}, was = conn.relayHeard ?? {}, since = (k) => (now[k] ?? 0) - (was[k] ?? 0);
+    const percent = (n) => Math.round(1000 * n / Math.max(1, since("totalSamplesReceived"))) / 10;
+    conn.relayHeard = now;
     if (conn !== pc) return;
     report(step, {
       local: type("local-candidate"), remote: type("remote-candidate"), pairs: pairs.length,
       sent: sum("requestsSent"), answered: sum("responsesReceived"), asked: sum("requestsReceived"),
       dtls: stats.find((s) => s.type === "transport")?.dtlsState,
       usedLocal: d.localCandidate, usedRemote: d.remoteCandidate, rttMs: d.rttMs,
+      kbps: was.timestamp ? Math.round(8 * since("bytesReceived") / Math.max(1, now.timestamp - was.timestamp)) : null,
+      patched: percent(since("concealedSamples") - since("silentConcealedSamples")),
+      stretched: percent(since("insertedSamplesForDeceleration") + since("removedSamplesForAcceleration")),
+      silent: percent(since("silentConcealedSamples")), energy: since("totalAudioEnergy"),
+      bufferMs: d.jitterBufferMs, late: now.packetsDiscarded,
+      output: ctx?.state, outputHz: ctx?.sampleRate, direct: directOutput, studio: studioMode, mic: !!mic,
       packets: d.packetsReceived, lost: d.packetsLost, jitterMs: d.jitterMs,
     });
   } catch { /* the peer closed meanwhile */ }
 }
 
+// The host's bandwidth probes arrive as a second, empty audio stream.
+const heard = (stats) => stats.filter((s) => s.type === "inbound-rtp" && s.kind === "audio")
+  .sort((a, b) => (b.bytesReceived ?? 0) - (a.bytesReceived ?? 0))[0];
 window.relayDiagnostics = async () => {
   const conn = pc, report = await conn?.getStats();
   const stats = report ? [...report.values()] : [];
   const transport = stats.find((s) => s.type === "transport");
   const pair = report?.get(transport?.selectedCandidatePairId)
     ?? stats.find((s) => s.type === "candidate-pair" && s.nominated && s.state === "succeeded");
-  const audio = stats.find((s) => s.type === "inbound-rtp" && s.kind === "audio");
+  const audio = heard(stats);
   const ms = (seconds) => seconds == null ? null : Math.round(seconds * 1000);
   return {
     state: conn?.connectionState ?? "idle",
@@ -88,11 +101,11 @@ window.relayDiagnostics = async () => {
     packetsLost: audio?.packetsLost ?? 0,
   };
 };
-// Every 4 s while connecting; once playing, on the next tick and each minute.
+// Every 4 s while connecting; once playing, on the next tick and every 12 s.
 setInterval(() => {
   if (!on || !pc) return;
   if (pc.connectionState !== "connected") { pc.relayTicks = 0; reportRoutes("trying", pc); }
-  else if ((pc.relayTicks = (pc.relayTicks ?? 0) + 1) % 15 === 1) reportRoutes("playing", pc);
+  else if ((pc.relayTicks = (pc.relayTicks ?? 0) + 1) % 3 === 1) reportRoutes("playing", pc);
 }, 4000);
 // Talk: the mic stream while on, its level meter, and whether this room's
 // plugin can hear browsers (older RELAYs offer a send-only track).
@@ -493,7 +506,7 @@ function connect() {
 function applyMicBitrate(sender) {
   const params = sender?.getParameters?.();
   if (params?.encodings?.length) {
-    params.encodings[0].maxBitrate = studioMode ? 256_000 : 48_000;
+    params.encodings[0].maxBitrate = studioMode ? 256_000 : 96_000;
     sender.setParameters(params).catch(() => {});
   }
 }
@@ -598,7 +611,10 @@ async function answer(sdp, acceptedServers, trickle = false) {
       }, 2000);
     }
   };
-  await (conn.relayRemote = conn.setRemoteDescription({ type: "offer", sdp }));
+  // Hosts up to 0.8.2 garble Opus voice modes. Without in-band FEC and at 96 kbps
+  // the browser stays in the music mode they decode well; RED still covers loss.
+  const music = sdp.replace(/useinbandfec=1/g, "useinbandfec=0");
+  await (conn.relayRemote = conn.setRemoteDescription({ type: "offer", sdp: music }));
   if (conn !== pc || sock !== ws) return;
   const t = conn.getTransceivers()[0];
   canTalk = /a=sendrecv/.test(sdp);
