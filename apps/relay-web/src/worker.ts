@@ -13,7 +13,10 @@ export interface Env {
 
 const MAX_PEERS = 16;
 const MAX_BYTES = 16 * 1024;
-const MAX_PER_SECOND = 20;
+const MAX_DIAG = 4 * 1024;
+// A browser with several adapters (VPN, virtual machines) trickles dozens of
+// candidates at once; closing it for that would loop it through reconnects.
+const MAX_PER_SECOND = 100;
 // Dual free, unlimited STUN servers maximize $0 direct P2P NAT traversal (IPv4 + IPv6).
 const STUN_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.cloudflare.com:3478" },
@@ -28,6 +31,46 @@ type Tag =
   | { role: "host"; keyHash: string }
   | { role: "peer"; id: number; kind?: string; name?: string; in?: boolean };
 
+const validSid = (value: unknown) =>
+  typeof value === "string" && /^[a-z0-9]{8,16}$/.test(value) ? { sid: value } : {};
+
+// The network a connection comes from, for the logs. Never the address.
+const origin = (req: Request) => {
+  const cf = (req.cf ?? {}) as Msg;
+  return { country: cf.country, region: cf.region, asn: cf.asn, isp: cf.asOrganization, colo: cf.colo,
+    ua: req.headers.get("User-Agent")?.slice(0, 200) };
+};
+
+// One ICE candidate without its address. Two `srflx` ports for one `rport`
+// mean the NAT gives each destination its own port, so STUN alone cannot work.
+export function route(line: string): Msg | undefined {
+  const f = line.replace(/^a=/, "").trim().split(/\s+/);
+  if (!f[0]?.startsWith("candidate:") || f.length < 8) return;
+  const after = (key: string) => { const i = f.indexOf(key, 8); return i < 0 ? undefined : f[i + 1]; };
+  const ip = f[4];
+  const [a, b] = ip.split(".").map(Number);
+  const net = ip.endsWith(".local") ? "mdns" : ip.includes(":") ? (/^f[cde]/i.test(ip) ? "v6-local" : "v6")
+    : a === 100 && b >= 64 && b < 128 ? "v4-cgnat"
+    : a === 10 || a === 127 || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) || (a === 169 && b === 254)
+      ? "v4-local" : "v4";
+  return { type: f[7], proto: f[2].toLowerCase(), net, port: Number(f[5]),
+    ...(after("rport") ? { rport: Number(after("rport")) } : {}) };
+}
+const routes = (sdp: string) => sdp.split(/\r?\n/).flatMap((l) => l.startsWith("a=candidate:") ? route(l) ?? [] : []);
+
+// What a listener's browser saw. Flat numbers, booleans and short strings only.
+async function diagnose(req: Request, room: string): Promise<Response> {
+  if (Number(req.headers.get("Content-Length") ?? MAX_DIAG + 1) > MAX_DIAG) return new Response(null, { status: 413 });
+  let body: unknown;
+  try { body = JSON.parse(await req.text()); } catch { /* rejected below */ }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return new Response(null, { status: 400 });
+  const seen = Object.fromEntries(Object.entries(body).slice(0, 40).flatMap(([k, v]) =>
+    /^[a-zA-Z]{1,24}$/.test(k) && (v === null || ["string", "number", "boolean"].includes(typeof v))
+      ? [[k, typeof v === "string" ? v.slice(0, 300) : v]] : []));
+  console.log(JSON.stringify({ ev: "client", name: room, ...origin(req), seen }));
+  return new Response(null, { status: 204 });
+}
+
 const cleanName = (value: unknown) => typeof value === "string"
   ? value.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 24) : "";
 
@@ -37,9 +80,12 @@ const validUfrag = (u: unknown): u is string =>
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
-    const m = url.pathname.match(/^\/([a-z0-9-]{1,48})(?:\/(host|peer))?\/?$/);
+    const m = url.pathname.match(/^\/([a-z0-9-]{1,48})(?:\/(host|peer|diag))?\/?$/);
     if (!m) return new Response("not found", { status: 404 });
     if (!m[2]) return env.ASSETS.fetch(new Request(new URL("/", url), req));
+    if (m[2] === "diag") {
+      return req.method === "POST" ? diagnose(req, m[1]) : new Response("post only", { status: 405 });
+    }
     if (req.headers.get("Upgrade") !== "websocket") {
       return new Response("websocket only", { status: 426 });
     }
@@ -175,6 +221,10 @@ export class Room extends DurableObject<Env> {
     server.serializeAttachment(tag);
     this.log("join", {
       role: isHost ? "host" : "peer",
+      name: url.pathname.split("/")[1],
+      ...(tag.role === "peer" ? { id: tag.id } : {}),
+      ...validSid(url.searchParams.get("sid")),
+      ...origin(req),
       auto: automatic,
       host: !!this.host(),
       peers: this.peers().length,
@@ -194,10 +244,15 @@ export class Room extends DurableObject<Env> {
     const rate = this.#rate.get(ws);
     if (rate?.second === second) {
       // A host negotiates with up to 16 peers + trickle bursts at once; peer limits stay tight.
-      if (++rate.count > (tag.role === "host" ? MAX_PER_SECOND * 12 : MAX_PER_SECOND)) return ws.close(1008, "rate");
+      if (++rate.count > (tag.role === "host" ? MAX_PER_SECOND * 3 : MAX_PER_SECOND)) {
+        this.log("flood", { role: tag.role, ...(tag.role === "peer" ? { id: tag.id } : {}) });
+        return ws.close(1008, "rate");
+      }
     } else this.#rate.set(ws, { second, count: 1 });
 
-    if (typeof data !== "string" || data.length > MAX_BYTES) return;
+    if (typeof data !== "string" || data.length > MAX_BYTES) {
+      return this.log("dropped", { role: tag.role, bytes: typeof data === "string" ? data.length : data.byteLength });
+    }
     let msg: Msg;
     try {
       msg = JSON.parse(data);
@@ -217,8 +272,10 @@ export class Room extends DurableObject<Env> {
         if (this.host() !== ws || to.readyState !== WebSocket.OPEN) return;
         send(to, { t: "offer", sdp: msg.sdp, ...(servers ? { servers } : {}),
           ...(msg.trickle === true ? { trickle: true } : {}) });
+        this.log("offer", { id: msg.to, trickle: msg.trickle === true, turn: !!servers && servers.length > STUN_SERVERS.length, routes: routes(msg.sdp) });
         this.admit(to, true);
       } else if (msg.t === "deny") {
+        this.log("deny", { id: msg.to });
         send(to, { t: "error", code: "denied" });
         this.admit(to, false);
       } else if (msg.t === "candidate" && this.host() === ws
@@ -227,6 +284,7 @@ export class Room extends DurableObject<Env> {
         && typeof msg.candidate === "string" && msg.candidate.length <= 2048
         && validUfrag(msg.ufrag)) {
         send(to, { t: "candidate", candidate: msg.candidate, ufrag: msg.ufrag });
+        this.log("candidate", { from: "host", id: msg.to, ...route(msg.candidate) });
       } else if (msg.t === "sources" && this.host() === ws && to?.readyState === WebSocket.OPEN
         && (to.deserializeAttachment() as { in?: boolean }).in
         && Array.isArray(msg.slots) && msg.slots.length <= 8
@@ -243,7 +301,7 @@ export class Room extends DurableObject<Env> {
       ws.serializeAttachment({ ...tag, kind, name: kind === "web" ? cleanName(msg.name) : "" });
       // `mix: "sources"`: this browser can play one track per person.
       const mix = kind === "web" && msg.mix === "sources" ? { mix: "sources" } : {};
-      this.log("hello", { kind, ...(mix.mix ? { mix: mix.mix } : {}), host: !!host });
+      this.log("hello", { id: tag.id, kind, ...(mix.mix ? { mix: mix.mix } : {}), host: !!host });
       if (host) send(host, { t: "hello", id: tag.id, kind, auth, ...mix });
       else send(ws, { t: "error", code: "no-host" });
     } else if (msg.t === "name" && tag.kind === "web") {
@@ -254,10 +312,12 @@ export class Room extends DurableObject<Env> {
       }
     } else if (msg.t === "answer" && tag.in && typeof msg.sdp === "string") {
       send(host, { t: "answer", id: tag.id, sdp: msg.sdp });
+      this.log("answer", { id: tag.id, routes: routes(msg.sdp) });
     } else if (msg.t === "candidate" && tag.in
       && typeof msg.candidate === "string" && msg.candidate.length <= 2048
       && validUfrag(msg.ufrag)) {
       send(host, { t: "candidate", id: tag.id, candidate: msg.candidate, ufrag: msg.ufrag });
+      this.log("candidate", { from: "peer", id: tag.id, ...route(msg.candidate) });
     }
   }
 
@@ -284,6 +344,7 @@ export class Room extends DurableObject<Env> {
     if (tag?.role === "peer") {
       this.log("leave", {
         role: "peer",
+        id: tag.id,
         ...(tag.kind ? { kind: tag.kind } : {}),
         admitted: !!tag.in,
         ...(code !== undefined ? { code } : {}),
@@ -312,6 +373,7 @@ export class Room extends DurableObject<Env> {
     ws!.serializeAttachment({ ...tag, in: yes });
     if (yes) {
       this.log("admit", {
+        id: tag.id,
         ...(tag.kind ? { kind: tag.kind } : {}),
         host: !!this.host(),
         peers: this.peers().length,

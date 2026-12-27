@@ -55,6 +55,13 @@ host and its peers. It never sees audio or the password.
   With no host connected the peer gets `{"t":"error","code":"no-host"}` and
   stays connected. When a host arrives, the object sends `{"t":"host"}` to its
   peers, and they send `hello` again.
+- `POST /<room>/diag` takes a connection report from the listen page: a flat
+  JSON object of at most 4 KB with the join step, WebRTC states, route types and
+  counts, and the failure reason. The worker adds country, network name and user
+  agent, and writes it to its logs. `sid`, also sent as `/peer?sid=`, ties one
+  page load together. The worker logs offers, answers and candidates from both
+  ends as route types and ports. RELAY's own log lines carry no addresses, passwords or
+  listener names.
 - Room is `relay_core::slug`: `[a-z0-9-]{1,48}`.
 - Ping: the object sets `setWebSocketAutoResponse("ping" → "pong")`.
   Clients send the text `ping` every 30 s.
@@ -116,7 +123,7 @@ or when its connection fails.
 Limits in the object:
 - At most 16 peers per room.
 - Messages over 16 KB are dropped.
-- More than 20 messages a second from a peer socket closes it. Hosts get 240
+- More than 100 messages a second from a peer socket closes it. Hosts get 300
   to allow simultaneous offers and candidate discoveries across a room.
 
 ## WebRTC media

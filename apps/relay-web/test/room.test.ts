@@ -1,5 +1,6 @@
 import { SELF } from "cloudflare:test";
 import { expect, it } from "vitest";
+import { route } from "../src/worker";
 
 type Msg = Record<string, any>;
 
@@ -176,6 +177,40 @@ it("tells the host when a peer leaves, and peers when the host leaves", async ()
   expect(await q.next()).toEqual({ t: "error", code: "no-host" });
 });
 
+it("keeps a browser that trickles many candidates at once", async () => {
+  const r = room();
+  const h = await open(`/${r}/host?key=${KEY}`);
+  await h.next();
+  const p = await open(`/${r}/peer`);
+  await p.next();
+  p.send({ t: "hello", kind: "web", auth: AUTH });
+  const { id } = await h.next();
+  h.send({ t: "offer", to: id, sdp: "host offer" });
+  await p.next();
+  for (let i = 0; i < 40; i++) {
+    p.send({ t: "candidate", candidate: `candidate:${i} 1 udp 1 192.0.2.1 ${i + 1} typ host`, ufrag: "abcd" });
+  }
+  for (let i = 0; i < 40; i++) expect((await h.next()).t).toBe("candidate");
+});
+
+it("describes a route without its address", () => {
+  const line = (ip: string, rest = "typ host") => `candidate:1 1 UDP 5 ${ip} 5000 ${rest}`;
+  expect(route(line("203.0.113.9", "typ srflx raddr 192.168.1.7 rport 6000")))
+    .toEqual({ type: "srflx", proto: "udp", net: "v4", port: 5000, rport: 6000 });
+  expect(["10.0.0.2", "100.72.1.1", "2001:db8::1", "fe80::1", "a-b.local"].map((ip) => route(line(ip))?.net))
+    .toEqual(["v4-local", "v4-cgnat", "v6", "v6-local", "mdns"]);
+  expect(route("nonsense")).toBeUndefined();
+});
+
+it("takes client reports and refuses anything else", async () => {
+  const post = (body: string) => SELF.fetch("https://relay.test/some-room/diag", { method: "POST", body });
+  expect((await post(JSON.stringify({ step: "fail", nested: {} }))).status).toBe(204);
+  expect((await post("[]")).status).toBe(400);
+  expect((await post("not json")).status).toBe(400);
+  expect((await post("x".repeat(5000))).status).toBe(413);
+  expect((await SELF.fetch("https://relay.test/some-room/diag")).status).toBe(405);
+});
+
 it("drops oversized, malformed, and unadmitted messages, closes a flooding socket", async () => {
   const r = room();
   const h = await open(`/${r}/host?key=${KEY}`);
@@ -192,7 +227,7 @@ it("drops oversized, malformed, and unadmitted messages, closes a flooding socke
   p.ws.send("not json");
   p.send({ t: "answer", sdp: "ok" });
   expect((await h.next()).sdp).toBe("ok");
-  for (let i = 0; i < 30; i++) p.ws.send("{}");
+  for (let i = 0; i < 250; i++) p.ws.send("{}");
   expect(await p.closed).toBe(1008);
 });
 

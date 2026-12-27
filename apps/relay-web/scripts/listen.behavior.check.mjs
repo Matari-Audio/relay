@@ -8,8 +8,9 @@ const source = readFileSync(process.env.LISTEN_SOURCE ?? new URL("../public/list
 const offer = { t: "offer", sdp: "v=0\r\na=ice-ufrag:host\r\na=sendrecv\r\n", trickle: true };
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-function browser({ webRtc = true, constructorThrows = false, rejectOffer = false, rejectPlayback = false, embedded = false, pathname = "/test-room" } = {}) {
+function browser({ brave = false, webRtc = true, constructorThrows = false, rejectOffer = false, rejectPlayback = false, embedded = false, pathname = "/test-room" } = {}) {
   const elements = new Map(), sockets = [], peers = [], timers = new Map(), micRequests = [];
+  const reports = [];
   let now = 0, nextTimer = 0;
   const element = (id) => {
     if (!elements.has(id)) {
@@ -75,7 +76,8 @@ function browser({ webRtc = true, constructorThrows = false, rejectOffer = false
     document: { getElementById: element, createElement: () => element("created"), documentElement: { classList: { remove() {} } }, addEventListener() {} },
     window: { RTCPeerConnection: webRtc ? Peer : undefined, top: topWindow, self: embedded ? {} : topWindow }, localStorage: storage, location: { pathname, protocol: "https:", host: "relay.test" },
     performance: { now: () => now }, WebSocket: Socket, AudioContext: Audio,
-    navigator: { mediaDevices: {
+    fetch: async (url, { body }) => { reports.push({ url, ...JSON.parse(body) }); },
+    navigator: { ...(brave ? { brave: {} } : {}), mediaDevices: {
       getUserMedia: (opts) => { micConstraints.push(opts); return new Promise((resolve, reject) => micRequests.push({ resolve, reject })); },
       enumerateDevices: async () => [],
     } },
@@ -87,7 +89,7 @@ function browser({ webRtc = true, constructorThrows = false, rejectOffer = false
   });
   vm.runInContext(source, context);
   return {
-    elements, sockets, micRequests, micConstraints, masterGains, storage,
+    reports, elements, sockets, micRequests, micConstraints, masterGains, storage,
     get rafCalls() { return rafCalls; },
     get cancelRafCalls() { return cancelRafCalls; },
     get peers() { return peers.filter((peer) => peer.connectionState !== "closed"); },
@@ -141,6 +143,28 @@ test("connection and host response timeouts stop the spinner and allow retry", a
   await flush();
   page.advance(20_001);
   assert.match(page.status(), /host did not respond/i);
+});
+
+test("a failed connection reports why, and Brave users are told which setting to change", async () => {
+  for (const brave of [true, false]) {
+    const page = browser({ brave });
+    page.click();
+    page.sockets[0].message({ t: "ice", servers: [] });
+    await flush();
+    page.sockets[0].message(offer);
+    await flush();
+    page.peers[0].state("failed");
+    const last = page.reports.at(-1);
+    assert.equal(last.url, "https://relay.test/test-room/diag");
+    assert.equal(last.step, "fail");
+    assert.equal(last.reason, "Connection failed");
+    assert.equal(last.state, "failed", "reported before the peer is torn down");
+    assert.equal(last.brave, brave);
+    assert.equal(/brave:\/\//.test(page.elements.get("detail").textContent), brave);
+  }
+  const off = browser({ webRtc: false });
+  off.click();
+  assert.equal(off.reports.at(-1).reason, "WebRTC unavailable", "reported although no socket ever opened");
 });
 
 test("no host remains a distinct waiting state and a host can join later", async () => {

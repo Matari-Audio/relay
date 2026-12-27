@@ -25,7 +25,46 @@ try { studioMode = localStorage.studioMode === "1"; } catch {}
 const elapsed = (at) => at == null || !timing ? null : Math.round(at - timing.start);
 out.onplaying = () => { if (timing && pc?.connectionState === "connected") timing.audio ??= performance.now(); };
 
-// Local diagnostics only: no recurring telemetry or media is sent to Cloudflare.
+// Connection reports: each step of a join, and why it failed, go to the
+// operator's logs. Route types and counts only: no addresses, names,
+// passwords or audio. `sid` ties one page load's reports together.
+const sid = Array.from({ length: 12 }, () => Math.floor(Math.random() * 36).toString(36)).join("");
+const isBrave = () => !!globalThis.navigator?.brave;
+function report(step, extra = {}) {
+  if (demo || !room) return;
+  try {
+    fetch(`${location.protocol}//${signal}/${room}/diag`, {
+      method: "POST", mode: "no-cors", keepalive: true,
+      body: JSON.stringify({
+        step, sid, brave: isBrave(), ms: elapsed(performance.now()), tries,
+        state: pc?.connectionState, ice: pc?.iceConnectionState, gathering: pc?.iceGatheringState,
+        signaling: pc?.signalingState, socket: ws?.readyState, ...pc?.relaySeen, ...extra,
+      }),
+    }).catch(() => {});
+  } catch { /* reporting never breaks listening */ }
+}
+
+// Which routes were tried, and whether any check was answered.
+async function reportRoutes(step, conn) {
+  try {
+    const stats = [...(await conn.getStats()).values()];
+    if (conn !== pc) return;
+    const pairs = stats.filter((s) => s.type === "candidate-pair");
+    const sum = (key) => pairs.reduce((n, p) => n + (p[key] ?? 0), 0);
+    const type = (kind) => [...new Set(stats.filter((s) => s.type === kind)
+      .map((c) => `${c.candidateType}/${c.protocol}`))].join(" ");
+    const d = await window.relayDiagnostics();
+    if (conn !== pc) return;
+    report(step, {
+      local: type("local-candidate"), remote: type("remote-candidate"), pairs: pairs.length,
+      sent: sum("requestsSent"), answered: sum("responsesReceived"), asked: sum("requestsReceived"),
+      dtls: stats.find((s) => s.type === "transport")?.dtlsState,
+      usedLocal: d.localCandidate, usedRemote: d.remoteCandidate, rttMs: d.rttMs,
+      packets: d.packetsReceived, lost: d.packetsLost, jitterMs: d.jitterMs,
+    });
+  } catch { /* the peer closed meanwhile */ }
+}
+
 window.relayDiagnostics = async () => {
   const conn = pc, report = await conn?.getStats();
   const stats = report ? [...report.values()] : [];
@@ -49,6 +88,12 @@ window.relayDiagnostics = async () => {
     packetsLost: audio?.packetsLost ?? 0,
   };
 };
+// Every 4 s while connecting; once playing, on the next tick and each minute.
+setInterval(() => {
+  if (!on || !pc) return;
+  if (pc.connectionState !== "connected") { pc.relayTicks = 0; reportRoutes("trying", pc); }
+  else if ((pc.relayTicks = (pc.relayTicks ?? 0) + 1) % 15 === 1) reportRoutes("playing", pc);
+}, 4000);
 // Talk: the mic stream while on, its level meter, and whether this room's
 // plugin can hear browsers (older RELAYs offer a send-only track).
 let mic, micLevel, canTalk = true, micRequest = 0, demoMic = false;
@@ -344,6 +389,13 @@ function closePeer() {
 }
 
 function fail(title, message) {
+  report("fail", { reason: title });
+  const blocked = pc?.iceGatheringState === "complete" && !pc.relaySeen?.udp;
+  if (pc && pc.connectionState !== "connected" && (blocked || isBrave())) {
+    message = isBrave()
+      ? "Brave may be blocking the connection. Open brave://settings/privacy, set WebRTC IP handling policy to Default, then press Listen to retry."
+      : "Your browser is blocking direct connections. Check its WebRTC privacy settings and extensions, then press Listen to retry.";
+  }
   stop();
   status(title, "bad");
   detail(message);
@@ -375,14 +427,14 @@ function connect() {
   timing = { start: performance.now() };
   let sock;
   try {
-    sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${signal}/${room}/peer`);
+    sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${signal}/${room}/peer?sid=${sid}`);
   } catch {
     return fail("Could not connect", "Check your connection and press Listen to retry.");
   }
   ws = sock;
   waitFor(15_000, "Connection timed out", "Check your connection and press Listen to retry.");
   sock.relayPong = Date.now();
-  sock.onopen = () => { if (sock === ws) { sock.relayPong = Date.now(); timing.socket = performance.now(); } };
+  sock.onopen = () => { if (sock === ws) { sock.relayPong = Date.now(); timing.socket = performance.now(); report("socket"); } };
   sock.onmessage = ({ data }) => {
     if (sock !== ws) return;
     sock.relayPong = Date.now();
@@ -424,8 +476,9 @@ function connect() {
     }
     else if (m.code === "full") fail("Room is full", "Try again when a place is available.");
   };
-  sock.onclose = () => {
+  sock.onclose = (e) => {
     if (!on || sock !== ws) return;
+    report("socket-closed", { code: e?.code, reason: e?.reason });
     clearTimeout(deadline);
     closePeer();
     // Keep retrying with capped exponential backoff (1s -> 15s jittered) instead
@@ -453,12 +506,19 @@ async function answer(sdp, acceptedServers, trickle = false) {
     delete timing.connected;
     delete timing.audio;
   }
+  report("offer");
   const sock = ws;
   const conn = (pc = new RTCPeerConnection({
     iceServers: acceptedServers ?? servers,
     bundlePolicy: "max-bundle",
     rtcpMuxPolicy: "require",
   }));
+  // Local routes found so far; no `udp` at all means the browser blocks it.
+  const seen = (conn.relaySeen = { udp: 0, tcp: 0, host: 0, srflx: 0, relay: 0, stunErrors: 0 });
+  conn.onicecandidateerror = (e) => {
+    seen.stunErrors++;
+    seen.stunError = `${e.errorCode} ${e.errorText ?? ""} ${e.url ?? ""}`;
+  };
   const send = (msg) => {
     if (conn === pc && sock === ws && sock?.readyState === WebSocket.OPEN) sock.send(JSON.stringify(msg));
   };
@@ -470,6 +530,11 @@ async function answer(sdp, acceptedServers, trickle = false) {
   const usable = new Promise((done) => { gathered = done; });
   conn.onicecandidate = ({ candidate }) => {
     if (conn !== pc) return;
+    if (candidate?.candidate) {
+      const proto = candidate.candidate.split(" ")[2]?.toLowerCase();
+      if (proto in seen) seen[proto]++;
+      if (candidate.type in seen) seen[candidate.type]++;
+    }
     if (!candidate || (!hasRelay && candidate.type === "srflx")) gathered();
     if (trickle && candidate) {
       const msg = { t: "candidate", candidate: candidate.candidate, ufrag };
@@ -479,6 +544,7 @@ async function answer(sdp, acceptedServers, trickle = false) {
   conn.onicegatheringstatechange = () => {
     if (conn !== pc || conn.iceGatheringState !== "complete") return;
     if (timing) timing.ice = performance.now();
+    report("gathered");
     gathered();
   };
   conn.ontrack = ({ track, streams, receiver }) => {
@@ -511,6 +577,7 @@ async function answer(sdp, acceptedServers, trickle = false) {
     if (conn !== pc) return;
     clearTimeout(conn.relayRetry);
     const s = conn.connectionState;
+    report("state");
     if (s === "connected") {
       tries = 0;
       if (timing) timing.connected = performance.now();
