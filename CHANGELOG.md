@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-## 0.9.0 (2026-12-27)
+## 0.9.1 (2026-12-27)
 
+- improvement: Output and input meters now match the active theme accent colors while preserving amber and red hot/clip warnings.
+- improvement: Updated the Settings button to a cog icon, added breathing room beside the Settings scrollbar, and tightened the About window with accent-highlighted clickable links.
 - improvement: Improve stability, audio quality, and upload efficiency with per-listener Opus encoders, loss-adaptive packet redundancy, proactive jitter and large-buffer playout sizing, and higher 256/320/510 kbps default bitrates.
 - fix: Always show the top-bar microphone button, display room members and names reliably for both hosts and guests, make the plugin taller for readable names and faders, and allow scrolling through all connected sources.
 - fix: Prevent unnecessary disconnects during background tabs and brief network blips, and add local connection diagnostics.
