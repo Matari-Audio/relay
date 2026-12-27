@@ -2,14 +2,16 @@
 
 ## Unreleased
 
-## 0.8.3 (2026-12-27)
+## 0.9.0 (2026-12-27)
 
-- improvement: Log host identity, plugin version, and plugin-to-host link quality diagnostics; guard browser stats against audio stream resets and report browser volume/mute state.
+- improvement: Improve stability, audio quality, and upload efficiency with per-listener Opus encoders, loss-adaptive packet redundancy, proactive jitter and large-buffer playout sizing, and higher 256/320/510 kbps default bitrates.
+- fix: Always show the top-bar microphone button, display room members and names reliably for both hosts and guests, make the plugin taller for readable names and faders, and allow scrolling through all connected sources.
+- fix: Prevent unnecessary disconnects during background tabs and brief network blips, and add local connection diagnostics.
 - fix: Voices from the browser player no longer turn garbled for a moment in your DAW.
-
-## 0.8.2 (2026-12-27)
-
+- improvement: Log host identity, plugin version, and plugin-to-host link quality diagnostics; guard browser stats against audio stream resets and report browser volume/mute state.
 - improvement: Refined the docked status footer, top bar layout, and right-click parameter menu.
+- fix: Smoother live window resizing without jitter or layout lag across macOS, Windows, and Linux hosts (VST3, CLAP, and AU), improved multi-monitor DPI scaling on Windows and embedded display scaling on Linux, fixed invisible standalone windows on Wayland, and more reliable graphics fallback and crash reporting.
+- improvement: More reliable keyboard shortcuts, special-key handling, international AltGr typing, audio-unit value entry, and macOS dictation/IME text input inside DAW hosts, plus smoother trackpad scrolling, accurate macOS sRGB color, and paused rendering when the plugin window is hidden.
 
 ## 0.8.1 (2026-12-26)
 
