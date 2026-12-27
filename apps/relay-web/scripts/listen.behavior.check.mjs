@@ -8,15 +8,15 @@ const source = readFileSync(process.env.LISTEN_SOURCE ?? new URL("../public/list
 const offer = { t: "offer", sdp: "v=0\r\na=ice-ufrag:host\r\na=sendrecv\r\n", trickle: true };
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-function browser({ brave = false, webRtc = true, constructorThrows = false, rejectOffer = false, rejectPlayback = false, embedded = false, pathname = "/test-room" } = {}) {
-  const elements = new Map(), sockets = [], peers = [], timers = new Map(), micRequests = [];
+function browser({ brave = false, webRtc = true, constructorThrows = false, rejectOffer = false, rejectPlayback = false, embedded = false, pathname = "/test-room", stats = null } = {}) {
+  const elements = new Map(), sockets = [], peers = [], timers = new Map(), intervals = [], micRequests = [];
   const reports = [];
   let now = 0, nextTimer = 0;
   const element = (id) => {
     if (!elements.has(id)) {
       const attributes = new Map();
       elements.set(id, {
-      value: "", min: -60, options: [], textContent: "", hidden: false,
+      value: id === "vol" ? "0" : "", min: -60, options: [], textContent: "", hidden: false,
       style: { setProperty() {} }, classList: { toggle() {}, remove() {} },
       setAttribute(key, value) { attributes.set(key, value); },
       getAttribute(key) { return attributes.get(key); },
@@ -48,6 +48,7 @@ function browser({ brave = false, webRtc = true, constructorThrows = false, reje
     getTransceivers() { return [{ sender: { getParameters: () => ({}), replaceTrack: async () => {} } }]; }
     async createAnswer() { return { type: "answer", sdp: "v=0\r\n" }; }
     async setLocalDescription(description) { this.localDescription = description; }
+    async getStats() { return new Map((stats ? stats() : []).map((s, i) => [s.id ?? `s${i}`, s])); }
     close() { this.connectionState = "closed"; }
     state(state) { this.connectionState = state; this.onconnectionstatechange(); }
     track(receiver = { playoutDelayHint: null, jitterBufferTarget: null }) {
@@ -83,7 +84,8 @@ function browser({ brave = false, webRtc = true, constructorThrows = false, reje
     } },
     RTCPeerConnection: webRtc ? Peer : undefined, slug: (s) => s, auth: async () => "credential",
     setTimeout: (fn, ms) => { const id = ++nextTimer; timers.set(id, { at: now + ms, fn }); return id; },
-    clearTimeout: (id) => timers.delete(id), setInterval() {},
+    clearTimeout: (id) => timers.delete(id),
+    setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
     requestAnimationFrame: () => ++rafCalls,
     cancelAnimationFrame: () => { cancelRafCalls++; },
   });
@@ -95,6 +97,7 @@ function browser({ brave = false, webRtc = true, constructorThrows = false, reje
     get peers() { return peers.filter((peer) => peer.connectionState !== "closed"); },
     click: () => element("form").onsubmit({ preventDefault() {} }),
     status: () => element("status").textContent,
+    tick(ms) { for (const i of intervals) if (i.ms === ms) i.fn(); },
     advance(ms) {
       const end = now + ms;
       for (;;) {
@@ -385,4 +388,56 @@ test("meter animation loop stays 0 Hz while idle and cancels on stop", () => {
   assert.equal(page.rafCalls, 1, "active session starts rAF");
   page.click();
   assert.equal(page.cancelRafCalls, 1, "stopping cancels rAF");
+});
+
+test("diagnostics guard against SSRC switches and include volume and stream count", async () => {
+  let step = 0;
+  const snapshots = [
+    [
+      { id: "audio-1", ssrc: 111, type: "inbound-rtp", kind: "audio", timestamp: 2000, bytesReceived: 50_000, packetsReceived: 214, totalSamplesReceived: 96_000, concealedSamples: 480, silentConcealedSamples: 0, totalAudioEnergy: 0.66 },
+      { id: "probe-2", ssrc: 222, type: "inbound-rtp", kind: "audio", timestamp: 2000, bytesReceived: 600, packetsReceived: 5, totalSamplesReceived: 0, concealedSamples: 0, silentConcealedSamples: 0, totalAudioEnergy: 0 },
+    ],
+    // Simulate Firefox dropping the old audio SSRC and exposing only the smaller stream.
+    [
+      { id: "probe-2", ssrc: 222, type: "inbound-rtp", kind: "audio", timestamp: 14_000, bytesReceived: 800, packetsReceived: 7, totalSamplesReceived: 960, concealedSamples: 0, silentConcealedSamples: 0, totalAudioEnergy: 0 },
+    ],
+    // Subsequent snapshot on the same SSRC resumes computing positive kbps.
+    [
+      { id: "probe-2", ssrc: 222, type: "inbound-rtp", kind: "audio", timestamp: 26_000, bytesReceived: 288_800, packetsReceived: 1207, totalSamplesReceived: 576_960, concealedSamples: 0, silentConcealedSamples: 0, totalAudioEnergy: 1.5 },
+    ],
+  ];
+  const page = browser({ stats: () => snapshots[Math.min(step, snapshots.length - 1)] });
+  page.click();
+  const socket = page.sockets[0];
+  socket.message({ t: "ice", servers: [] });
+  await flush();
+  socket.message(offer);
+  await flush();
+  page.peers[0].track();
+  page.peers[0].state("connected");
+  page.tick(4_000);
+  await flush();
+  const first = page.reports.filter((r) => r.step === "playing").at(-1);
+  assert.equal(first.streams, 2);
+  assert.equal(first.tracks, 1);
+  assert.equal(first.volDb, 0);
+  assert.equal(first.muted, false);
+  assert.equal(first.audioVol, 1);
+  step = 1;
+  page.tick(4_000);
+  page.tick(4_000);
+  page.tick(4_000);
+  await flush();
+  const second = page.reports.filter((r) => r.step === "playing").at(-1);
+  assert.equal(second.kbps, null, "SSRC switch resets baseline instead of emitting negative kbps");
+  assert.ok(second.patched >= 0 && second.silent >= 0 && second.energy >= 0, "no negative deltas on SSRC switch");
+  assert.equal(second.streams, 1);
+  step = 2;
+  page.tick(4_000);
+  page.tick(4_000);
+  page.tick(4_000);
+  await flush();
+  const third = page.reports.filter((r) => r.step === "playing").at(-1);
+  assert.equal(third.kbps, 192, "positive kbps resumes once steady on the new SSRC");
+  assert.equal(third.energy, 1.5);
 });

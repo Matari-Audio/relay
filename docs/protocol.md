@@ -57,11 +57,15 @@ host and its peers. It never sees audio or the password.
   peers, and they send `hello` again.
 - `POST /<room>/diag` takes a connection report from the listen page: a flat
   JSON object of at most 4 KB with the join step, WebRTC states, route types and
-  counts, and the failure reason. The worker adds country, network name and user
-  agent, and writes it to its logs. `sid`, also sent as `/peer?sid=`, ties one
-  page load together. The worker logs offers, answers and candidates from both
-  ends as route types and ports. RELAY's own log lines carry no addresses, passwords or
-  listener names.
+  counts, audio volume/mute/stream counts, and the failure reason. The worker adds
+  country, network name and user agent, and writes it to its logs. `sid`, also sent
+  as `/peer?sid=`, ties one page load together. Plugins also pass optional `?v=`
+  (version) and `?os=` query parameters on `/host` and `/peer`, which the worker
+  keeps on the socket's Hibernation attachment (`who` / `hostInfo`) so join, admit,
+  leave and link logs identify both the host and each peer without storing IP
+  addresses, passwords or listener names. The worker logs offers, answers and
+  candidates from both ends as route types and ports. RELAY's own log lines carry
+  no addresses, passwords or listener names.
 - Room is `relay_core::slug`: `[a-z0-9-]{1,48}`.
 - Ping: the object sets `setWebSocketAutoResponse("ping" → "pong")`.
   Clients send the text `ping` every 30 s.
@@ -84,6 +88,7 @@ or when its connection fails.
 | object → peers | `{"t":"error","code":"no-host"}` when the host socket closes |
 | object → peer | `{"t":"error","code":"full"}`, then close: the 33rd peer |
 | object → everyone | `{"t":"roster","you":id\|null,"peers":[{"id","kind","name"?}…]}` when the room changes or a name changes |
+| plugin → object | `{"t":"link",…}` periodic link-quality telemetry (host cap/bitrate/gate/per-peer BWE/RED/underruns/packets, or guest cap/bitrate/BWE/RED/gate/packets/latency); logged by the object and never forwarded |
 
 - `roster` lists who is in the room: the host as `{"id":0,"kind":"host"}`,
   then every peer the host has sent an offer, with the `kind` from its hello

@@ -588,6 +588,8 @@ struct Voice {
     playout: StreamPlayout,
     stereo: bool,
     peak: [f32; CHANNELS],
+    rx_pkts: u64,
+    rx_peak: f32,
 }
 
 impl Voice {
@@ -600,12 +602,17 @@ impl Voice {
             playout: StreamPlayout::new(min_target, 4_800),
             stereo: false,
             peak: [0.0; CHANNELS],
+            rx_pkts: 0,
+            rx_peak: 0.0,
         })
     }
 
     fn push(&mut self, packet: &[u8], time: u64) {
         let pcm = self.decode.run(packet, time);
         if !pcm.is_empty() {
+            self.rx_pkts = self.rx_pkts.saturating_add(1);
+            let max = pcm.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+            self.rx_peak = self.rx_peak.max(max);
             self.playout.push(pcm);
         }
     }
@@ -639,6 +646,8 @@ struct Peer {
     estimate: u32,
     /// Whether RFC 2198 RED send redundancy is currently enabled on this peer.
     red: bool,
+    /// Audio packets written to this peer.
+    tx_pkts: u64,
 }
 
 impl Peer {
@@ -786,6 +795,7 @@ impl Host {
             gain: 1.0,
             estimate: target_bwe as u32,
             red: true,
+            tx_pkts: 0,
         });
         Some(sdp)
     }
@@ -1140,7 +1150,11 @@ impl Host {
             let data: Arc<[u8]> = self.packet[..n].into();
             for p in self.peers.iter_mut().filter(|p| p.live && !p.web) {
                 if let Some(w) = p.rtc.writer(p.mid) {
-                    p.dead |= w.write(PT, now, at, Arc::clone(&data)).is_err();
+                    if w.write(PT, now, at, Arc::clone(&data)).is_ok() {
+                        p.tx_pkts = p.tx_pkts.saturating_add(1);
+                    } else {
+                        p.dead = true;
+                    }
                 }
                 p.next = Self::drain(p, &self.ice, self.cap);
             }
@@ -1190,11 +1204,61 @@ impl Host {
             let web_data: Arc<[u8]> = self.web_packet[..web_n].into();
             for p in self.peers.iter_mut().filter(|p| p.live && p.web) {
                 if let Some(w) = p.rtc.writer(p.mid) {
-                    p.dead |= w.write(PT, now, at, Arc::clone(&web_data)).is_err();
+                    if w.write(PT, now, at, Arc::clone(&web_data)).is_ok() {
+                        p.tx_pkts = p.tx_pkts.saturating_add(1);
+                    } else {
+                        p.dead = true;
+                    }
                 }
                 p.next = Self::drain(p, &self.ice, self.cap);
             }
         }
+    }
+
+    /// Snapshot of host and per-peer link quality for signaling diagnostics.
+    pub fn link_stats(&mut self, rate: u32, lan_peers: usize) -> serde_json::Value {
+        let cap = self.cap.clamp(MIN_BPS, MAX_BPS);
+        let plugin_gated = self.silent_frames >= GATE_AFTER_FRAMES;
+        let web_gated = self.web_silent_frames >= GATE_AFTER_FRAMES;
+        let plugin_kbps = self.plugin_bitrate() / 1000;
+        let web_kbps = self.web_bitrate() / 1000;
+        let live = self.live();
+        let peers: Vec<serde_json::Value> = self
+            .peers
+            .iter_mut()
+            .map(|p| {
+                let peak = std::mem::take(&mut p.voice.rx_peak);
+                let peak_pct = (peak.clamp(0.0, 1.0) * 100.0).round() as u32;
+                let buf_ms = (p.voice.playout.fill() as u64 * 1000) / 48_000;
+                serde_json::json!({
+                    "id": p.id,
+                    "kind": if p.web { "web" } else { "plugin" },
+                    "live": p.live,
+                    "estKbps": p.estimate / 1000,
+                    "opusKbps": p.opus_bitrate(cap) / 1000,
+                    "red": p.red,
+                    "txPkts": p.tx_pkts,
+                    "rxPkts": p.voice.rx_pkts,
+                    "peakPct": peak_pct,
+                    "bufMs": buf_ms,
+                    "underruns": p.voice.playout.underruns,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "t": "link",
+            "ver": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "rate": rate,
+            "capKbps": cap / 1000,
+            "pluginKbps": plugin_kbps,
+            "webKbps": web_kbps,
+            "pluginGated": plugin_gated,
+            "webGated": web_gated,
+            "live": live,
+            "lanPeers": lan_peers,
+            "peers": peers,
+        })
     }
 }
 
@@ -1219,6 +1283,9 @@ pub struct Guest {
     cap: u32,
     estimate: u32,
     red: bool,
+    tx_pkts: u64,
+    rx_pkts: u64,
+    rx_peak: f32,
 }
 
 impl Guest {
@@ -1244,6 +1311,9 @@ impl Guest {
             cap: MAX_BPS,
             estimate: bwe_target(MAX_BPS, FRAME_PLUGIN) as u32,
             red: true,
+            tx_pkts: 0,
+            rx_pkts: 0,
+            rx_peak: 0.0,
         })
     }
 
@@ -1277,6 +1347,9 @@ impl Guest {
         self.time = 0;
         self.estimate = want as u32;
         self.red = true;
+        self.tx_pkts = 0;
+        self.rx_pkts = 0;
+        self.rx_peak = 0.0;
         Some(patch_opus_sdp(&answer.to_sdp_string(), true))
     }
 
@@ -1295,6 +1368,9 @@ impl Guest {
         self.mid = None;
         self.last_audio = None;
         self.disconnected = None;
+        self.tx_pkts = 0;
+        self.rx_pkts = 0;
+        self.rx_peak = 0.0;
     }
 
     pub fn live(&self) -> bool {
@@ -1397,7 +1473,9 @@ impl Guest {
                 && let Some(w) = rtc.writer(mid)
             {
                 let data: Arc<[u8]> = self.packet[..n].into();
-                let _ = w.write(PT, now, at, data);
+                if w.write(PT, now, at, data).is_ok() {
+                    self.tx_pkts = self.tx_pkts.saturating_add(1);
+                }
                 *next = drain(rtc, &self.ice, |_| {}).unwrap_or(*next);
             }
         }
@@ -1456,6 +1534,9 @@ impl Guest {
             if pcm.is_empty() {
                 continue;
             }
+            self.rx_pkts = self.rx_pkts.saturating_add(1);
+            let max = pcm.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+            self.rx_peak = self.rx_peak.max(max);
             self.last_audio = Some(now);
             self.out.clear();
             match resampler(&mut self.down, 48_000, rate) {
@@ -1468,6 +1549,37 @@ impl Guest {
             }
         }
         retry
+    }
+
+    /// Snapshot of guest link quality for signaling diagnostics.
+    pub fn link_stats(&mut self, rate: u32, latency_frames: u32, lan: bool) -> serde_json::Value {
+        let cap = self.cap.clamp(MIN_BPS, MAX_BPS);
+        let live = self.live();
+        let gated = self.silent_frames >= GATE_AFTER_FRAMES;
+        let peak = std::mem::take(&mut self.rx_peak);
+        let peak_pct = (peak.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let buf_ms = if rate > 0 {
+            (u64::from(latency_frames) * 1000) / u64::from(rate)
+        } else {
+            0
+        };
+        serde_json::json!({
+            "t": "link",
+            "ver": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "rate": rate,
+            "capKbps": cap / 1000,
+            "live": live,
+            "estKbps": self.estimate / 1000,
+            "opusKbps": self.bitrate() / 1000,
+            "red": self.red,
+            "gated": gated,
+            "txPkts": self.tx_pkts,
+            "rxPkts": self.rx_pkts,
+            "peakPct": peak_pct,
+            "bufMs": buf_ms,
+            "lan": lan,
+        })
     }
 }
 
@@ -2144,5 +2256,50 @@ mod tests {
         assert_eq!(targets, vec![cf1, cf6, g1, g6]);
         let v4: Vec<_> = targets.into_iter().filter(|a| a.is_ipv4()).collect();
         assert_eq!(v4, vec![cf1, g1]);
+    }
+
+    #[test]
+    fn host_and_guest_link_stats_report_version_bitrate_and_peers() {
+        let now = Instant::now();
+        let mut host = Host::new(false).unwrap();
+        host.set_cap(192_000);
+        let sdp = host.offer("42", false, now).unwrap();
+        host.offer("99", true, now).unwrap();
+        host.peers[0].live = true;
+        host.peers[0].tx_pkts = 120;
+        host.peers[0].voice.rx_pkts = 80;
+        host.peers[0].voice.rx_peak = 0.5;
+        let stats = host.link_stats(48_000, 1);
+        assert_eq!(stats["t"], "link");
+        assert_eq!(stats["ver"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(stats["os"], std::env::consts::OS);
+        assert_eq!(stats["capKbps"], 192);
+        assert_eq!(stats["lanPeers"], 1);
+        assert_eq!(stats["live"], 1);
+        let peers = stats["peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0]["id"], "42");
+        assert_eq!(peers[0]["kind"], "plugin");
+        assert_eq!(peers[0]["txPkts"], 120);
+        assert_eq!(peers[0]["rxPkts"], 80);
+        assert_eq!(peers[0]["peakPct"], 50);
+        // Peak resets after reporting so silent intervals read 0.
+        assert_eq!(host.link_stats(48_000, 1)["peers"][0]["peakPct"], 0);
+
+        let mut guest = Guest::new(false).unwrap();
+        guest.set_cap(510_000);
+        guest.offer(&sdp, now).unwrap();
+        guest.tx_pkts = 10;
+        guest.rx_pkts = 25;
+        guest.rx_peak = 0.25;
+        let g = guest.link_stats(48_000, 960, false);
+        assert_eq!(g["t"], "link");
+        assert_eq!(g["ver"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(g["capKbps"], 510);
+        assert_eq!(g["txPkts"], 10);
+        assert_eq!(g["rxPkts"], 25);
+        assert_eq!(g["peakPct"], 25);
+        assert_eq!(g["bufMs"], 20);
+        assert_eq!(guest.link_stats(48_000, 960, false)["peakPct"], 0);
     }
 }

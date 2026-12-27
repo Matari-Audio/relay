@@ -55,21 +55,35 @@ async function reportRoutes(step, conn) {
       .map((c) => `${c.candidateType}/${c.protocol}`))].join(" ");
     const d = await window.relayDiagnostics();
     // Change since the last report: how much of the sound was real.
-    const now = heard(stats) ?? {}, was = conn.relayHeard ?? {}, since = (k) => (now[k] ?? 0) - (was[k] ?? 0);
-    const percent = (n) => Math.round(1000 * n / Math.max(1, since("totalSamplesReceived"))) / 10;
+    // Guard against SSRC switches or stat resets (e.g. Firefox switching probe/audio streams).
+    const inbound = stats.filter((s) => s.type === "inbound-rtp" && s.kind === "audio");
+    const now = heard(stats) ?? {};
+    const prev = conn.relayHeard;
+    const same = !!prev?.id && prev.id === now.id
+      && prev.ssrc === now.ssrc
+      && (now.packetsReceived ?? 0) >= (prev.packetsReceived ?? 0)
+      && (now.bytesReceived ?? 0) >= (prev.bytesReceived ?? 0)
+      && (now.totalSamplesReceived ?? 0) >= (prev.totalSamplesReceived ?? 0);
+    const was = same ? prev : {};
+    const since = (k) => Math.max(0, (now[k] ?? 0) - (was[k] ?? 0));
+    const percent = (n) => Math.round(1000 * Math.max(0, n) / Math.max(1, since("totalSamplesReceived"))) / 10;
     conn.relayHeard = now;
     if (conn !== pc) return;
+    const firstAudio = tracks.values().next().value?.audio;
     report(step, {
       local: type("local-candidate"), remote: type("remote-candidate"), pairs: pairs.length,
       sent: sum("requestsSent"), answered: sum("responsesReceived"), asked: sum("requestsReceived"),
       dtls: stats.find((s) => s.type === "transport")?.dtlsState,
       usedLocal: d.localCandidate, usedRemote: d.remoteCandidate, rttMs: d.rttMs,
-      kbps: was.timestamp ? Math.round(8 * since("bytesReceived") / Math.max(1, now.timestamp - was.timestamp)) : null,
+      kbps: was.timestamp && now.timestamp > was.timestamp
+        ? Math.round(8 * since("bytesReceived") / (now.timestamp - was.timestamp)) : null,
       patched: percent(since("concealedSamples") - since("silentConcealedSamples")),
       stretched: percent(since("insertedSamplesForDeceleration") + since("removedSamplesForAcceleration")),
       silent: percent(since("silentConcealedSamples")), energy: since("totalAudioEnergy"),
       bufferMs: d.jitterBufferMs, late: now.packetsDiscarded,
       output: ctx?.state, outputHz: ctx?.sampleRate, direct: directOutput, studio: studioMode, mic: !!mic,
+      volDb: +vol.value, muted: muteAll, audioVol: firstAudio ? Math.round(firstAudio.volume * 100) / 100 : null,
+      streams: inbound.length, tracks: tracks.size,
       packets: d.packetsReceived, lost: d.packetsLost, jitterMs: d.jitterMs,
     });
   } catch { /* the peer closed meanwhile */ }

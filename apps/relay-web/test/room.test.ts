@@ -1,5 +1,5 @@
 import { SELF } from "cloudflare:test";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { route } from "../src/worker";
 
 type Msg = Record<string, any>;
@@ -306,4 +306,107 @@ it("forwards a browser's per-source mix request and the host's validated slot ma
   h.send({ t: "sources", to: hello.id, slots: [{ slot: 9, peer: 0 }] });
   h.send({ t: "sources", to: hello.id, slots: [{ slot: 1, peer: 0, extra: "x" }, { slot: 2, peer: 3 }] });
   expect(await p.next()).toEqual({ t: "sources", slots: [{ slot: 1, peer: 0 }, { slot: 2, peer: 3 }] });
+});
+
+it("logs host version/os metadata on peer events and sanitizes link telemetry without forwarding", async () => {
+  const logged: Msg[] = [];
+  const spy = vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+    if (typeof line === "string" && line.startsWith("{")) {
+      try { logged.push(JSON.parse(line)); } catch { /* ignore */ }
+    }
+  });
+  try {
+    const r = room();
+    const h = await open(`/${r}/host?key=${KEY}&v=0.8.2&os=linux`);
+    await h.next();
+    const p = await open(`/${r}/peer?v=0.8.2&os=windows`);
+    await p.next();
+    p.send({ t: "hello", kind: "plugin", auth: AUTH });
+    const hello = await h.next();
+    h.send({ t: "offer", to: hello.id, sdp: "v=0" });
+    await p.next();
+    h.send({
+      t: "link",
+      ev: "spoofed",
+      room: "spoofed",
+      role: "peer",
+      who: "spoofed",
+      ver: "0.8.2",
+      capKbps: 192,
+      webKbps: 192,
+      bad_key: "drop",
+      nested: { secret: "drop" },
+      peers: [{ id: String(hello.id), kind: "plugin", live: true, opusKbps: 192, bad_nested: { x: 1 } }],
+    });
+    // A second immediate host link within the 1 s cooldown is dropped without closing the socket.
+    h.send({ t: "link", capKbps: 64 });
+    // Peer link spoofing reserved keys and peers array must not overwrite server fields or log peers.
+    p.send({
+      t: "link",
+      ev: "admit",
+      room: "fake",
+      role: "host",
+      id: 0,
+      kind: "web",
+      who: null,
+      hostInfo: null,
+      ver: "0.8.2",
+      capKbps: 510,
+      live: true,
+      opusKbps: 192,
+      rxPkts: 42,
+      peers: [{ id: "spoof" }],
+    });
+    p.send({ t: "link", capKbps: 64, rxPkts: 99 });
+    // Flush both link messages by sending an answer and awaiting it on the host.
+    p.send({ t: "answer", sdp: "v=0" });
+    expect(await h.next()).toEqual({ t: "answer", id: hello.id, sdp: "v=0" });
+    // Neither socket should ever receive a forwarded link message.
+    h.send({ t: "candidate", to: hello.id, candidate: "candidate:1 1 udp 1 198.51.100.1 1234 typ srflx", ufrag: "ufrag1" });
+    expect((await p.next()).t).toBe("candidate");
+
+    const peerJoin = logged.find((e) => e.ev === "join" && e.role === "peer" && e.id === hello.id);
+    expect(peerJoin).toMatchObject({ ver: "0.8.2", os: "windows", hostInfo: { ver: "0.8.2", os: "linux" } });
+    const admit = logged.find((e) => e.ev === "admit" && e.id === hello.id);
+    expect(admit).toMatchObject({ who: { ver: "0.8.2", os: "windows" }, hostInfo: { ver: "0.8.2", os: "linux" } });
+    const hostLinks = logged.filter((e) => e.ev === "link" && e.role === "host");
+    expect(hostLinks).toHaveLength(1);
+    const hostLink = hostLinks[0];
+    expect(hostLink).toMatchObject({
+      ev: "link",
+      role: "host",
+      who: { ver: "0.8.2", os: "linux" },
+      capKbps: 192,
+      webKbps: 192,
+      peers: [{ id: String(hello.id), kind: "plugin", live: true, opusKbps: 192 }],
+    });
+    expect(hostLink.room).not.toBe("spoofed");
+    expect(hostLink).not.toHaveProperty("bad_key");
+    expect(hostLink).not.toHaveProperty("nested");
+    expect(hostLink.peers[0]).not.toHaveProperty("bad_nested");
+    const peerLinks = logged.filter((e) => e.ev === "link" && e.role === "peer");
+    expect(peerLinks).toHaveLength(1);
+    const peerLink = peerLinks[0];
+    expect(peerLink).toMatchObject({
+      ev: "link",
+      role: "peer",
+      id: hello.id,
+      kind: "plugin",
+      who: { ver: "0.8.2", os: "windows" },
+      hostInfo: { ver: "0.8.2", os: "linux" },
+      capKbps: 510,
+      rxPkts: 42,
+    });
+    expect(peerLink.room).not.toBe("fake");
+    expect(peerLink).not.toHaveProperty("peers");
+    p.ws.close(1000);
+    await p.closed;
+    await h.next(); // leave
+    const peerLeave = logged.find((e) => e.ev === "leave" && e.role === "peer" && e.id === hello.id);
+    expect(peerLeave).toMatchObject({ who: { ver: "0.8.2", os: "windows" }, hostInfo: { ver: "0.8.2", os: "linux" } });
+    h.ws.close(1000);
+    await h.closed;
+  } finally {
+    spy.mockRestore();
+  }
 });

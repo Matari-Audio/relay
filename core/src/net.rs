@@ -33,6 +33,12 @@ const IDLE: Duration = Duration::from_millis(10);
 /// Share (LAN only): the longest a part-filled LAN PCM datagram waits for more
 /// samples so tiny host blocks pack into full UDP datagrams. Never delays WebRTC.
 const COALESCE: Duration = Duration::from_millis(2);
+/// Periodic link-quality telemetry cadence over the existing signaling socket.
+const LINK_LOG_EVERY: Duration = Duration::from_secs(15);
+/// Minimum interval between transition-triggered link reports.
+const LINK_LOG_MIN: Duration = Duration::from_secs(2);
+const CLIENT_VER: &str = env!("CARGO_PKG_VERSION");
+const CLIENT_OS: &str = std::env::consts::OS;
 
 /// Owns the network thread; dropping it stops and joins the thread.
 pub struct Link {
@@ -149,6 +155,9 @@ struct Session {
     /// Automatic peer transitions skip the 1.5 s mDNS wait (mDNS still runs in
     /// parallel and promotes LAN seamlessly when discovered).
     skip_lan_wait: bool,
+    last_link_log: Option<Instant>,
+    /// Last reported `(active_peers, lan_active)` signature for transition logging.
+    last_link_sig: (usize, bool),
 }
 
 struct LanPeer {
@@ -170,9 +179,9 @@ impl Session {
                     *key = crate::random_key();
                 }
                 let auto = if s.automatic { "&auto=1" } else { "" };
-                format!("/{room}/host?key={key}{auto}")
+                format!("/{room}/host?key={key}{auto}&v={CLIENT_VER}&os={CLIENT_OS}")
             }
-            _ if s.guest.is_some() => format!("/{room}/peer"),
+            _ if s.guest.is_some() => format!("/{room}/peer?v={CLIENT_VER}&os={CLIENT_OS}"),
             _ => return Some(s),
         };
         if !room.is_empty() {
@@ -280,6 +289,8 @@ impl Session {
             trouble: None,
             opened: Instant::now(),
             skip_lan_wait: false,
+            last_link_log: None,
+            last_link_sig: (0, false),
         })
     }
 
@@ -437,6 +448,16 @@ impl Session {
                     .talking
                     .store(self.rtc.as_ref().map_or(0, Host::talking) as u32, Relaxed);
                 self.send(shared, tx, rx, now);
+                let active = internet > 0
+                    || self.rtc.as_ref().is_some_and(|h| h.len() > 0)
+                    || !self.peers.is_empty();
+                self.report_link(
+                    shared,
+                    now,
+                    (internet, !self.peers.is_empty()),
+                    active,
+                    false,
+                );
             }
             Role::Join => {
                 if self.host.is_none()
@@ -494,8 +515,59 @@ impl Session {
                     });
                 }
                 self.send(shared, tx, rx, now);
+                let active = internet || lan;
+                self.report_link(shared, now, (usize::from(internet), lan), active, lan);
             }
             Role::Off | Role::Room => {}
+        }
+    }
+
+    /// Report host or guest link quality over the existing signaling socket on
+    /// live/LAN transitions (throttled) and every `LINK_LOG_EVERY` while active.
+    /// Idle sessions send nothing so the signaling Durable Object can hibernate.
+    fn report_link(
+        &mut self,
+        shared: &Shared,
+        now: Instant,
+        sig: (usize, bool),
+        active: bool,
+        lan: bool,
+    ) {
+        if !self.up {
+            return;
+        }
+        let Some(signal) = self.signal.as_ref() else {
+            return;
+        };
+        let changed = sig != self.last_link_sig;
+        let due = if changed {
+            self.last_link_log
+                .is_none_or(|t| now.saturating_duration_since(t) >= LINK_LOG_MIN)
+        } else if active {
+            let since = self.last_link_log.unwrap_or(self.opened);
+            now.saturating_duration_since(since) >= LINK_LOG_EVERY
+        } else {
+            false
+        };
+        if !due {
+            return;
+        }
+        let rate = shared.rate.load(Relaxed);
+        let msg = match self.role {
+            Role::Share => self
+                .rtc
+                .as_mut()
+                .map(|h| h.link_stats(rate, self.peers.len())),
+            Role::Join => self
+                .guest
+                .as_mut()
+                .map(|g| g.link_stats(rate, shared.latency.load(Relaxed), lan)),
+            Role::Off | Role::Room => None,
+        };
+        if let Some(msg) = msg {
+            self.last_link_log = Some(now);
+            self.last_link_sig = sig;
+            signal.send(&msg);
         }
     }
 
@@ -1097,6 +1169,7 @@ mod tests {
         let (mut pushed, mut returned, mut heard, mut returned_heard) =
             (0usize, 0usize, Vec::<f32>::new(), Vec::<f32>::new());
         let (mut offers, mut quality_step) = (0, 0);
+        let (mut host_links, mut join_links) = (Vec::new(), Vec::new());
         let ceilings = [64_000, 128_000, 192_000, 510_000];
         // Debug builds run the codec well below real time; give them room.
         while start.elapsed() < Duration::from_secs(20)
@@ -1126,11 +1199,19 @@ mod tests {
             }
             for m in from_join.try_iter() {
                 let mut v: Value = serde_json::from_str(&m).unwrap();
+                if v["t"] == "link" {
+                    join_links.push(v);
+                    continue;
+                }
                 v["id"] = json!(7);
                 to_host.send(Msg::Text(v.to_string())).unwrap();
             }
             for m in from_host.try_iter() {
                 let v: Value = serde_json::from_str(&m).unwrap();
+                if v["t"] == "link" {
+                    host_links.push(v);
+                    continue;
+                }
                 if v["t"] == "candidate" {
                     to_join.send(Msg::Text(v.to_string())).unwrap();
                     continue;
@@ -1201,6 +1282,39 @@ mod tests {
         let tail = &returned_heard[returned_heard.len() - 11_025..];
         let rms = (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
         assert!((0.25..0.4).contains(&rms), "return rms {rms}, want 0.354");
+        assert!(
+            host_links.iter().any(|l| l["live"] == 1
+                && l["ver"] == CLIENT_VER
+                && l["peers"].as_array().is_some_and(|p| p.len() == 1)),
+            "host emitted live link telemetry: {host_links:?}"
+        );
+        assert!(
+            join_links
+                .iter()
+                .any(|l| l["live"] == true && l["ver"] == CLIENT_VER),
+            "joiner emitted live link telemetry: {join_links:?}"
+        );
+    }
+
+    #[test]
+    fn idle_sessions_do_not_emit_periodic_link_telemetry() {
+        for role in [Role::Share, Role::Join] {
+            let shared = Shared::new();
+            shared.rate.store(48_000, Relaxed);
+            let mut session = Session::build(&shared, role, false).unwrap();
+            let (out, from) = std::sync::mpsc::channel();
+            let (_to, inbox) = std::sync::mpsc::channel();
+            session.signal = Some(Signal { out, inbox });
+            session.up = true;
+            session.hello_sent = true;
+            session.opened -= LINK_LOG_EVERY + Duration::from_secs(5);
+            let ((_, mut tx), (mut rx, _)) = crate::rings();
+            session.step(&shared, &mut tx, &mut rx);
+            assert!(
+                from.try_recv().is_err(),
+                "idle {role:?} must stay silent so the room Durable Object hibernates"
+            );
+        }
     }
 
     /// Share → Join through the deployed signaling worker. Run with

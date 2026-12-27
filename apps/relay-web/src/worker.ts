@@ -25,20 +25,64 @@ const STUN_SERVERS: RTCIceServer[] = [
 
 type Msg = Record<string, unknown>;
 type RTCIceServer = { urls: string | string[]; username?: string; credential?: string };
-// Host keyHash lives in the Hibernation attachment (0 SQLite writes/storage).
+type Who = {
+  country?: string;
+  region?: string;
+  asn?: number;
+  isp?: string;
+  colo?: string;
+  ver?: string;
+  os?: string;
+};
+// Host keyHash and compact origin/version live in the Hibernation attachment (0 SQLite writes/storage).
 // A peer is `in` once the host has sent it an offer; `kind` comes from its hello.
 type Tag =
-  | { role: "host"; keyHash: string }
-  | { role: "peer"; id: number; kind?: string; name?: string; in?: boolean };
+  | { role: "host"; keyHash: string; who?: Who }
+  | { role: "peer"; id: number; kind?: string; name?: string; in?: boolean; who?: Who };
 
 const validSid = (value: unknown) =>
   typeof value === "string" && /^[a-z0-9]{8,16}$/.test(value) ? { sid: value } : {};
+const validVer = (value: unknown) =>
+  typeof value === "string" && /^[0-9a-zA-Z._-]{1,24}$/.test(value) ? { ver: value } : {};
+const validOs = (value: unknown) =>
+  typeof value === "string" && /^[a-z0-9_-]{1,16}$/.test(value) ? { os: value } : {};
 
 // The network a connection comes from, for the logs. Never the address.
 const origin = (req: Request) => {
   const cf = (req.cf ?? {}) as Msg;
   return { country: cf.country, region: cf.region, asn: cf.asn, isp: cf.asOrganization, colo: cf.colo,
     ua: req.headers.get("User-Agent")?.slice(0, 200) };
+};
+
+const whoFrom = (req: Request, url: URL): Who | undefined => {
+  const cf = (req.cf ?? {}) as Msg;
+  const w: Who = {
+    ...(typeof cf.country === "string" ? { country: cf.country } : {}),
+    ...(typeof cf.region === "string" ? { region: cf.region } : {}),
+    ...(typeof cf.asn === "number" ? { asn: cf.asn } : {}),
+    ...(typeof cf.asOrganization === "string" ? { isp: cf.asOrganization.slice(0, 80) } : {}),
+    ...(typeof cf.colo === "string" ? { colo: cf.colo } : {}),
+    ...validVer(url.searchParams.get("v")),
+    ...validOs(url.searchParams.get("os")),
+  };
+  return Object.keys(w).length ? w : undefined;
+};
+
+const RESERVED_LINK_KEYS = new Set(["t", "ev", "room", "role", "id", "kind", "who", "hostInfo", "peers"]);
+const flatScalars = (obj: unknown, maxKeys: number, reserved?: Set<string>): Msg => {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  return Object.fromEntries(Object.entries(obj).slice(0, maxKeys).flatMap(([k, v]) =>
+    (!reserved || !reserved.has(k)) && /^[a-zA-Z]{1,24}$/.test(k) && (v === null || ["string", "number", "boolean"].includes(typeof v))
+      ? [[k, typeof v === "string" ? v.slice(0, 120) : v]] : []));
+};
+
+// Sanitize a plugin's periodic link-quality report: flat metrics + bounded peer summaries (host only).
+const sanitizeLink = (msg: Msg, allowPeers: boolean): Msg => {
+  const out = flatScalars(msg, 32, RESERVED_LINK_KEYS);
+  if (allowPeers && Array.isArray(msg.peers)) {
+    out.peers = msg.peers.slice(0, MAX_PEERS).map((p) => flatScalars(p, 16));
+  }
+  return out;
 };
 
 // One ICE candidate without its address. Two `srflx` ports for one `rport`
@@ -154,7 +198,7 @@ const send = (ws: WebSocket | undefined, msg: Msg) => {
 
 export class Room extends DurableObject<Env> {
   private log(ev: string, data: Msg = {}) {
-    console.log(JSON.stringify({ ev, room: this.ctx.id.toString().slice(0, 12), ...data }));
+    console.log(JSON.stringify({ ...data, ev, room: this.ctx.id.toString().slice(0, 12) }));
   }
 
   // Refuse via Hibernation API so the Durable Object is never disqualified from hibernating.
@@ -167,8 +211,9 @@ export class Room extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  // Per-socket rate window. Lost on hibernation, which only happens when idle.
+  // Per-socket rate window and link-telemetry cooldown. Lost on hibernation, which only happens when idle.
   #rate = new WeakMap<WebSocket, { second: number; count: number }>();
+  #linkAt = new WeakMap<WebSocket, number>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -177,6 +222,11 @@ export class Room extends DurableObject<Env> {
 
   host(except?: WebSocket) {
     return this.ctx.getWebSockets("host").find((ws) => ws !== except && ws.readyState === WebSocket.OPEN);
+  }
+
+  private hostInfo(except?: WebSocket): Who | undefined {
+    const h = this.host(except)?.deserializeAttachment() as Tag | null;
+    return h?.role === "host" ? h.who : undefined;
   }
 
   peers(except?: WebSocket) {
@@ -195,6 +245,7 @@ export class Room extends DurableObject<Env> {
       && (!automatic || !this.host());
     let tags: string[];
     let tag: Tag;
+    const who = whoFrom(req, url);
     if (isHost) {
       const key = url.searchParams.get("key") ?? "";
       if (!/^[0-9a-fA-F]{16,128}$/.test(key)) return new Response("bad key", { status: 400 });
@@ -206,7 +257,7 @@ export class Room extends DurableObject<Env> {
       }
       current?.close(4001, "replaced");
       tags = ["host"];
-      tag = { role: "host", keyHash: hash };
+      tag = { role: "host", keyHash: hash, ...(who ? { who } : {}) };
     } else {
       if (this.peers().length >= MAX_PEERS) return this.refuse("full");
       let id = 0;
@@ -214,17 +265,21 @@ export class Room extends DurableObject<Env> {
         id = crypto.getRandomValues(new Uint32Array(1))[0];
       } while (id === 0 || this.ctx.getWebSockets(`id:${id}`).length > 0);
       tags = ["peer", `id:${id}`];
-      tag = { role: "peer", id };
+      tag = { role: "peer", id, ...(who ? { who } : {}) };
     }
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, tags);
     server.serializeAttachment(tag);
+    const hInfo = isHost ? undefined : this.hostInfo();
     this.log("join", {
       role: isHost ? "host" : "peer",
       name: url.pathname.split("/")[1],
       ...(tag.role === "peer" ? { id: tag.id } : {}),
       ...validSid(url.searchParams.get("sid")),
+      ...validVer(url.searchParams.get("v")),
+      ...validOs(url.searchParams.get("os")),
       ...origin(req),
+      ...(hInfo ? { hostInfo: hInfo } : {}),
       auto: automatic,
       host: !!this.host(),
       peers: this.peers().length,
@@ -260,6 +315,23 @@ export class Room extends DurableObject<Env> {
       return;
     }
     if (!msg || typeof msg !== "object") return;
+
+    if (msg.t === "link") {
+      if (tag.role === "peer" && tag.kind !== "plugin") return;
+      const now = Date.now();
+      const prev = this.#linkAt.get(ws);
+      if (prev !== undefined && now - prev < 1_000) return;
+      this.#linkAt.set(ws, now);
+      const hInfo = tag.role === "peer" ? this.hostInfo() : undefined;
+      this.log("link", {
+        ...sanitizeLink(msg, tag.role === "host"),
+        role: tag.role,
+        ...(tag.role === "peer" ? { id: tag.id, ...(tag.kind ? { kind: tag.kind } : {}) } : {}),
+        ...(tag.who ? { who: tag.who } : {}),
+        ...(hInfo ? { hostInfo: hInfo } : {}),
+      });
+      return;
+    }
 
     if (tag.role === "host") {
       const to = this.ctx.getWebSockets(`id:${msg.to}`)[0];
@@ -342,10 +414,13 @@ export class Room extends DurableObject<Env> {
       // Too late to mark; a duplicate leave is harmless.
     }
     if (tag?.role === "peer") {
+      const hInfo = this.hostInfo();
       this.log("leave", {
         role: "peer",
         id: tag.id,
         ...(tag.kind ? { kind: tag.kind } : {}),
+        ...(tag.who ? { who: tag.who } : {}),
+        ...(hInfo ? { hostInfo: hInfo } : {}),
         admitted: !!tag.in,
         ...(code !== undefined ? { code } : {}),
         host: !!this.host(),
@@ -356,6 +431,7 @@ export class Room extends DurableObject<Env> {
     } else if (tag?.role === "host" && !this.host(ws)) {
       this.log("leave", {
         role: "host",
+        ...(tag.who ? { who: tag.who } : {}),
         ...(code !== undefined ? { code } : {}),
         peers: this.peers().length,
       });
@@ -372,9 +448,12 @@ export class Room extends DurableObject<Env> {
     if (tag?.role !== "peer" || !!tag.in === yes) return;
     ws!.serializeAttachment({ ...tag, in: yes });
     if (yes) {
+      const hInfo = this.hostInfo();
       this.log("admit", {
         id: tag.id,
         ...(tag.kind ? { kind: tag.kind } : {}),
+        ...(tag.who ? { who: tag.who } : {}),
+        ...(hInfo ? { hostInfo: hInfo } : {}),
         host: !!this.host(),
         peers: this.peers().length,
       });
