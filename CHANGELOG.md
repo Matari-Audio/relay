@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.9.3 (2026-12-28)
+
+- fix: macOS Logic Pro: fixed unresponsive dialog buttons (License, Settings, About, Diagnostics) under out-of-process Audio Unit hosting and persisted resized window dimensions once resizing settles so newly added instances inherit the current size.
+
 ## 0.9.2 (2026-12-28)
 
 - improvement: Built-in Diagnostics panel now automatically shows live host, audio performance, graphics/display status, recent events, one-click Copy Diagnostics, and Open Logs.
