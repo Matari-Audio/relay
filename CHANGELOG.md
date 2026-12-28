@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.9.2 (2026-12-28)
+
+- improvement: Built-in Diagnostics panel now automatically shows live host, audio performance, graphics/display status, recent events, one-click Copy Diagnostics, and Open Logs.
+- fix: Improved macOS 15 display and rendering recovery, preventing blank or frozen plugin windows and improving AUv2/AUv3 resizing and display pacing.
+- fix: Improved Windows multi-monitor DPI, popup, and window backdrop stability, and Linux display scaling and GPU resize reliability.
+- improvement: Tightened the About modal layout with properly sized link underlines and restored the plain cog Settings icon.
+- fix: Improved opt-in crash, freeze, and startup visibility diagnostics.
+
 ## 0.9.1 (2026-12-27)
 
 - improvement: Output and input meters now match the active theme accent colors while preserving amber and red hot/clip warnings.
