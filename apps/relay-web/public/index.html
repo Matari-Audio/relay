@@ -34,10 +34,17 @@
     });
   }
 </script>
-<link rel="preload" href="/fonts/GoogleSansFlex.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="https://matari-audio.com/fonts/matari-sans-form-0400.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/GeistMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/MaterialSymbolsRounded-relay.woff2" as="font" type="font/woff2" crossorigin>
 <style>
+@font-face {
+  font-family: "Matari Sans Form";
+  src: url("https://matari-audio.com/fonts/matari-sans-form-0400.woff2") format("woff2");
+  font-weight: 400 800;
+  font-stretch: 84% 130%;
+  font-display: swap;
+}
 @font-face {
   font-family: "Google Sans Flex";
   src: url(/fonts/GoogleSansFlex.woff2) format("woff2");
@@ -83,7 +90,7 @@
   --warn: #d89b3c;
   --clip: #ff5c6c;
   --on-clip: #14080a;
-  --font: "Google Sans Flex", system-ui, -apple-system, sans-serif;
+  --font: "Matari Sans Form", "Google Sans Flex", system-ui, -apple-system, sans-serif;
   --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --t: 110ms cubic-bezier(0.2, 0, 0, 1);
   accent-color: var(--accent);
@@ -105,7 +112,9 @@ body {
   place-items: center;
   padding: 20px 16px;
   color: var(--ink);
-  font: 400 13px/18px var(--font);
+  font: 420 13px/18px var(--font);
+  font-stretch: 94%;
+  font-variation-settings: "opsz" 16, "SQRE" 38, "ROND" 30;
   -webkit-font-smoothing: antialiased;
 }
 .embedded body {
@@ -205,9 +214,9 @@ a { color: var(--accent); text-underline-offset: 3px; }
   font-family: var(--font);
   font-size: 16.5px;
   line-height: 1;
-  font-weight: 900;
-  font-stretch: 145%;
-  font-variation-settings: "opsz" 144, "wght" 900, "wdth" 145;
+  font-weight: 600;
+  font-stretch: 130%;
+  font-variation-settings: "opsz" 55, "SQRE" 84, "ROND" 18;
   letter-spacing: 0.03em;
   color: var(--ink);
 }
@@ -427,7 +436,7 @@ a { color: var(--accent); text-underline-offset: 3px; }
 .tf input::placeholder { color: var(--muted); }
 .tf select option { background: var(--surface); color: var(--ink); }
 #room {
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: 13px;
   letter-spacing: -0.01em;
 }
@@ -452,6 +461,7 @@ a { color: var(--accent); text-underline-offset: 3px; }
 /* Collapsible Settings drawer (Studio audio toggle + Mic picker) */
 #settings {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 7px;
 }
 .toggle {
@@ -487,10 +497,10 @@ a { color: var(--accent); text-underline-offset: 3px; }
   white-space: nowrap;
 }
 .toggle small {
-  font-family: var(--mono);
-  font-size: 10.5px;
+  font-family: var(--font);
+  font-size: 11px;
   color: var(--muted);
-  white-space: nowrap;
+  text-wrap: pretty;
 }
 .toggle .pill {
   flex: none;
@@ -499,7 +509,7 @@ a { color: var(--accent); text-underline-offset: 3px; }
   padding: 0 8px;
   display: inline-grid;
   place-items: center;
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: 10.5px;
   font-weight: 500;
   letter-spacing: 0.02em;
@@ -939,7 +949,7 @@ a { color: var(--accent); text-underline-offset: 3px; }
 }
 .grp .ms { font-size: 15px; }
 .grp .solo-lbl {
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: 11px;
   font-weight: 700;
   line-height: 1;
@@ -1000,6 +1010,7 @@ a { color: var(--accent); text-underline-offset: 3px; }
   .strip.master { width: auto; margin-left: 0; }
   .meter-row, .fader { min-height: 116px; }
   .foot { padding: 4px 10px; }
+  .foot .hint { white-space: normal; }
   .foot .proto { display: none; }
 }
 

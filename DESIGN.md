@@ -3,7 +3,7 @@ name: RELAY
 theme: Adobe Spectrum 2 dark (ThemeSpec gray-50 rgb(27,27,27), blue-900 rgb(86,129,255))
 radius: 0px (crisp Spectrum 2 corners)
 fonts:
-  ui: Google Sans Flex (morf-kit-data::studio_fonts)
+  ui: Matari Sans Form (morf-kit-data::studio_fonts)
   numbers: Geist Mono (morf-kit-data::studio_fonts)
   icons: Adobe Spectrum 2 Icons (morf-kit-data::s2_icons)
 ---
@@ -13,15 +13,16 @@ fonts:
 RELAY's plugin editor uses the unified Matari Audio Spectrum 2 dark design
 language on MORF 2:
 one `ThemeSpec -> tokens_from_style(&Style::STUDIO)` pipeline (`gray-50` ground,
-`blue-900` accent, `0px` corners), studio typography (`Google Sans Flex` +
+`blue-900` accent, `0px` corners), studio typography (`Matari Sans Form` +
 `Geist Mono`), neutral segmented selection, and solid tonal (`Variant::Soft`)
 icon buttons rendered with `s2_glyph`.
 
 ## Type and surfaces
 
-- **Typography.** Google Sans Flex carries labels, controls, and headings in
-  sentence case (`morf_kit_data::studio_fonts`). Geist Mono carries tabular
-  numerals, room slugs, bitrates, latency, and LAN addresses.
+- **Typography.** Matari Sans Form carries labels, controls, and headings in
+  sentence case. The player loads the site’s variable font and the native editor
+  uses bundled studio faces. Google Sans Flex supplies missing glyphs and
+  supports open builds. Geist Mono carries meters, bitrates and latency.
 - **Surfaces & corners.** Four-layer neutral tonal ladder (`Well -> Canvas ->
   Surface -> Raised -> Overlay`) with `0px` crisp corners and a flush hairline
   seam separating the top bar from the workspace stage.
