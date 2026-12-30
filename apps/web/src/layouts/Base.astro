@@ -13,13 +13,13 @@ const { title, description } = Astro.props;
     <meta name="description" content={description} />
     <meta name="color-scheme" content="dark" />
     <title>{title}</title>
-    <link rel="preload" as="font" type="font/woff2" href="https://matari-audio.com/fonts/matari-sans-form-0400.woff2" crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href="https://matari-audio.com/fonts/matari-sans.woff2" crossorigin />
     <style is:global>
       @font-face {
         font-family: "Matari Sans Form";
-        src: url("https://matari-audio.com/fonts/matari-sans-form-0400.woff2") format("woff2");
-        font-weight: 400 800;
-        font-stretch: 84% 130%;
+        src: url("https://matari-audio.com/fonts/matari-sans.woff2") format("woff2");
+        font-weight: 100 1000;
+        font-stretch: 35% 200%;
         font-display: swap;
       }
       @font-face { font-family: Barlow; font-weight: 600; font-display: swap; src: url("/fonts/Barlow-SemiBold.woff2") format("woff2"); }
