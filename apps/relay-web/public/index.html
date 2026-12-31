@@ -39,10 +39,10 @@
 <link rel="preload" href="/fonts/MaterialSymbolsRounded-relay.woff2" as="font" type="font/woff2" crossorigin>
 <style>
 @font-face {
-  font-family: "Matari Sans Form";
+  font-family: "Matari Sans";
   src: url("https://matari-audio.com/fonts/matari-sans.woff2") format("woff2");
   font-weight: 100 1000;
-  font-stretch: 35% 200%;
+  font-stretch: 25% 200%;
   font-display: swap;
 }
 @font-face {
@@ -90,7 +90,7 @@
   --warn: #d89b3c;
   --clip: #ff5c6c;
   --on-clip: #14080a;
-  --font: "Matari Sans Form", "Google Sans Flex", system-ui, -apple-system, sans-serif;
+  --font: "Matari Sans", "Google Sans Flex", system-ui, -apple-system, sans-serif;
   --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --t: 110ms cubic-bezier(0.2, 0, 0, 1);
   accent-color: var(--accent);
@@ -114,7 +114,7 @@ body {
   color: var(--ink);
   font: 420 13px/18px var(--font);
   font-stretch: 94%;
-  font-variation-settings: "opsz" 16, "SQRE" 38, "ROND" 30;
+  font-variation-settings: "ROND" 0, "SQRE" 0, "opsz" 16, "ASLT" 0;
   -webkit-font-smoothing: antialiased;
 }
 .embedded body {
@@ -216,7 +216,8 @@ a { color: var(--accent); text-underline-offset: 3px; }
   line-height: 1;
   font-weight: 600;
   font-stretch: 130%;
-  font-variation-settings: "opsz" 55, "SQRE" 84, "ROND" 18;
+  font-variation-settings: "ROND" 0, "SQRE" 62, "opsz" 64, "ASLT" 100;
+  font-feature-settings: "calt" 1, "ss01" 1, "ss03" 1;
   letter-spacing: 0.03em;
   color: var(--ink);
 }

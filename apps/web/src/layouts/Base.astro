@@ -16,10 +16,10 @@ const { title, description } = Astro.props;
     <link rel="preload" as="font" type="font/woff2" href="https://matari-audio.com/fonts/matari-sans.woff2" crossorigin />
     <style is:global>
       @font-face {
-        font-family: "Matari Sans Form";
+        font-family: "Matari Sans";
         src: url("https://matari-audio.com/fonts/matari-sans.woff2") format("woff2");
         font-weight: 100 1000;
-        font-stretch: 35% 200%;
+        font-stretch: 25% 200%;
         font-display: swap;
       }
       @font-face { font-family: Barlow; font-weight: 600; font-display: swap; src: url("/fonts/Barlow-SemiBold.woff2") format("woff2"); }
@@ -44,8 +44,8 @@ const { title, description } = Astro.props;
         margin: 0;
         background: var(--bg);
         color: var(--text);
-        font: 500 14px/1.4 "Matari Sans Form", Barlow, system-ui, sans-serif;
-        font-variation-settings: "SQRE" 42, "ROND" 30;
+        font: 500 14px/1.4 "Matari Sans", Barlow, system-ui, sans-serif;
+        font-variation-settings: "ROND" 0, "SQRE" 0, "opsz" 16, "ASLT" 0;
         color-scheme: dark;
       }
 

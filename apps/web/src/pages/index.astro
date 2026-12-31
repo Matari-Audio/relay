@@ -64,7 +64,13 @@ const paths = [
   }
 
   header { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; height: 20px; }
-  h1 { margin: 0; font-size: 15px; letter-spacing: 0.06em; }
+  h1 {
+    margin: 0;
+    font-size: 15px;
+    letter-spacing: 0.06em;
+    font-feature-settings: "calt" 1, "ss01" 1, "ss03" 1;
+    font-variation-settings: "ROND" 0, "SQRE" 62, "opsz" 64, "ASLT" 100;
+  }
   .mark { width: 18px; height: 18px; color: var(--accent); stroke: currentColor; stroke-width: 13; stroke-linecap: round; stroke-linejoin: round; fill: none; }
 
   .controls { display: grid; gap: 8px; min-width: 0; }
